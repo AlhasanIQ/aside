@@ -66,17 +66,27 @@ Rooms live under the current OS user’s local state directory. Participants on 
 
 The journal rewrites a bounded snapshot. Up to 500 posts can be configured. Each additional reader increases storage work, and broadcasting every post to every model increases context and inference cost. The field trials used two agents and a host. Room expiry ends delivery. Transcripts remain available to that account.
 
-## Build and validate
+## Install a release
 
-The private repository requires GitHub access. On the T3 backend host, with Go 1.23 or newer and the GitHub CLI authenticated for this repository, run
+On the T3 backend host, use Go 1.23 or newer and a GitHub CLI account with access to this private repository. To install the first tagged release, run
 
 ```sh
 gh repo clone AlhasanIQ/aside
 cd aside
+git switch --detach v0.1.0
 ./install.sh
 ```
 
-Ensure the user’s local binary directory is on the harness shell’s PATH. Run `git pull --ff-only` and `./install.sh` from the checkout to update both the binary and skill. To verify the checkout and installed command, run
+Ensure the user’s local binary directory is on the harness shell’s PATH. To update an existing checkout to the latest published release, run the following in that checkout. To reinstall an earlier release, substitute its tag.
+
+```sh
+release_tag=$(gh release view --repo AlhasanIQ/aside --json tagName --jq .tagName) &&
+  git fetch origin tag "$release_tag" &&
+  git switch --detach "$release_tag" &&
+  ./install.sh
+```
+
+To verify the checkout and installed command, run
 
 ```sh
 aside guide
