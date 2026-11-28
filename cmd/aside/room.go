@@ -150,6 +150,10 @@ func (s *store) resolve(id string) (string, error) {
 		}
 		id = string(data)
 	}
+	return checkedRoomID(id)
+}
+
+func checkedRoomID(id string) (string, error) {
 	if !roomID.MatchString(id) {
 		return "", fmt.Errorf("invalid room ID %q", id)
 	}

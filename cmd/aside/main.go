@@ -239,7 +239,7 @@ func run(ctx context.Context, args []string) error {
 		if f.NArg() != 2 {
 			return errors.New("usage: aside join ROOM NAME")
 		}
-		id, err := s.resolve(f.Arg(0))
+		id, err := checkedRoomID(f.Arg(0))
 		if err != nil {
 			return err
 		}
@@ -257,7 +257,10 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("usage: aside chat [--as NAME] [ROOM]; use --json watch for a structured stream")
 		}
 		if f.NArg() == 1 {
-			o.room = f.Arg(0)
+			o.room, err = checkedRoomID(f.Arg(0))
+			if err != nil {
+				return err
+			}
 		}
 	}
 	id, err := s.resolve(o.room)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -67,5 +68,18 @@ func TestEmptyRoomFlagDoesNotPostToBoundRoom(t *testing.T) {
 	}
 	if len(after.Events) != before {
 		t.Fatalf("empty --room posted into bound room %s: %d -> %d events", r.ID, before, len(after.Events))
+	}
+}
+
+func TestExplicitEmptyPositionalRoom(t *testing.T) {
+	host, _, r := seats(t, 5)
+	if _, err := host.closeRoom(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ASIDE_ROOM", r.ID)
+	for _, args := range [][]string{{"join", "", "guest"}, {"chat", ""}} {
+		if err := run(context.Background(), args); err == nil || !strings.Contains(err.Error(), "invalid room ID") {
+			t.Errorf("explicit empty positional room for %s: %v", args[0], err)
+		}
 	}
 }
