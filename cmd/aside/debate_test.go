@@ -87,10 +87,11 @@ func TestAbandonedRoundKeepsOpeningOutOfHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range closed.Members {
-		if m.Opening != "" {
-			t.Fatal("abandoned opening retained after close")
-		}
+	if got, err := closed.ownOpening(a.actor); got != "first answer" || err != nil {
+		t.Fatalf("author recovery: %q %v", got, err)
+	}
+	if got, err := closed.ownOpening(host.actor); err == nil || got != "" {
+		t.Fatalf("host read sealed opening: %q %v", got, err)
 	}
 	for _, e := range closed.Events {
 		if e.Kind == "opening" || e.Text == "first answer" {

@@ -46,3 +46,18 @@ func (s *store) submitOpening(id, text string) (*room, error) {
 		return true, nil
 	})
 }
+
+// ownOpening returns only the caller's submission, including in an incomplete round.
+func (r *room) ownOpening(actor string) (string, error) {
+	if m := r.person(actor); m != nil {
+		if m.Opening != "" {
+			return m.Opening, nil
+		}
+		for _, e := range r.Events {
+			if e.Kind == "opening" && e.From == m.Name {
+				return e.Text, nil
+			}
+		}
+	}
+	return "", errors.New("this seat has no recorded opening in this room")
+}

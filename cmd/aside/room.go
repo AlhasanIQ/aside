@@ -74,12 +74,22 @@ func localStore() (*store, error) {
 	thread := os.Getenv("T3CODE_THREAD_ID")
 	var identity string
 	for _, entry := range []struct{ k, v string }{
-		{"t3", thread}, {"codex", os.Getenv("CODEX_THREAD_ID")}, {"claude", os.Getenv("CLAUDE_CODE_SESSION_ID")}, {"participant", os.Getenv("ASIDE_ACTOR")},
+		{"t3", thread}, {"codex", os.Getenv("CODEX_THREAD_ID")}, {"claude", os.Getenv("CLAUDE_CODE_SESSION_ID")},
 	} {
 		if entry.v != "" {
 			identity = entry.k + ":" + entry.v
 			break
 		}
+	}
+	if alias := os.Getenv("ASIDE_ACTOR"); alias != "" {
+		if identity == "" {
+			identity = "participant:" + alias
+		} else {
+			// Environment strings cannot contain NUL, so namespace boundaries are unambiguous.
+			identity = "seat:" + identity + "\x00" + alias
+		}
+		// A local alias has an inbox, but the enclosing T3 thread is not its address.
+		thread = ""
 	}
 	if identity == "" {
 		sid, err := unix.Getsid(0)
@@ -281,7 +291,7 @@ func (s *store) join(id, name string) (*room, error) {
 		}
 		if m := r.person(s.actor); m != nil {
 			if m.Name != name {
-				return false, fmt.Errorf("this session already joined as %s", m.Name)
+				return false, fmt.Errorf("this session already joined as %s; use a distinct T3 thread or set ASIDE_ACTOR for the peer", m.Name)
 			}
 			if m.Done {
 				return false, errors.New("this participant has finished in this room")
@@ -355,6 +365,10 @@ func (s *store) post(id, kind, body, key string, reply int) (event, error) {
 			m.Done = true
 		}
 		result = r.add(m.Name, kind, body, key, reply)
+		// A caught-up sender does not need another durable write to skip its own post.
+		if m.Seen == result.Seq-1 {
+			m.Seen = result.Seq
+		}
 		return true, nil
 	})
 	return result, err
@@ -366,9 +380,6 @@ func (s *store) closeRoom(id string) (*room, error) {
 		}
 		if r.Closed {
 			return false, nil
-		}
-		for i := range r.Members {
-			r.Members[i].Opening = ""
 		}
 		r.Closed = true
 		r.add("host", "close", "", "", 0)

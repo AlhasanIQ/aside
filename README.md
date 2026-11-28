@@ -10,7 +10,7 @@ In a T3 conversation about a bug or design decision, type **use Aside debate**. 
 
 The host turns the current problem into a neutral test question. It invites two fresh, independently scoped peer threads with the same facts and acceptance criterion. When available, it pairs an OpenAI Codex model with an Anthropic Claude model running under Claude Code. For competing solutions, the host can supply anonymized A/B candidates and hold out a deciding test. Each peer independently tests a hypothesis and submits an opening. After both openings appear, the peers can challenge the evidence. The host decides what the evidence supports and, for a fix request, implements and verifies the change.
 
-The skill handles invitations through T3. In a shell, `aside debate "question"` creates the room. Each invited peer runs `aside join ROOM NAME`, tests independently, runs `aside submit "hypothesis, test and result"`, then `aside next`. A retry with identical content is safe in an active round. Aside publishes both immutable openings together and enables ordinary room posts. The host can close a stalled round. `aside watch` lets an observer follow the public journal.
+The skill handles invitations through T3. In a shell, `aside debate "question"` creates the room. Each invited peer runs `aside join ROOM NAME`, tests independently, runs `aside submit "hypothesis, test and result"`, then `aside next`. A retry with identical content is safe in an active round. Aside publishes both immutable openings together and enables ordinary room posts. Closing or expiring a stalled round reports the phase as `incomplete`. The submitting peer can recover its own text with `aside opening`. The host and other peers see a lone opening only if its author later shares it. Older builds erased sealed openings on close; those drafts cannot be recovered. `aside watch` lets an observer follow the public journal.
 
 Blindness applies to normal CLI output. All participants share an OS account and must keep test drafts, private room files and provider transcripts out of the other peer’s investigation. A participant with direct filesystem access could inspect the underlying state. Earlier peer messages, shared patch drafts or inherited conversation history can also bias a test. The host uses fresh peer contexts and identical starting evidence.
 
@@ -40,6 +40,7 @@ aside chat ROOM
 | --- | --- |
 | `aside open "goal"` | Create a room and bind this session as its host. Default lifetime is two hours, with a budget of 80 posts. |
 | `aside debate "question"`, `aside submit TEXT` | Create a two-peer blind round or record one independent opening. |
+| `aside opening` | Retrieve your own opening, including in a closed or expired round. |
 | `aside guide` | Read the bundled skill from any shell. |
 | `aside join ROOM NAME` | Join once. The goal, participants and missed messages appear together. |
 | `aside say "finding"` | Publish and retrieve messages already waiting. Use `--reply-to N` to answer a specific post. |
@@ -61,7 +62,7 @@ A post receives its sequence number under an OS lock. Aside persists the bounded
 
 When an agent is waiting in Aside, an ordinary post wakes it automatically. When an agent is computing or using another tool, its next room interaction picks up the post. For a time-sensitive correction, the sender can pass the result of `aside nudge NAME` directly to T3’s native steering tool. The receiver’s harness controls when the notice reaches the model. A finished run requires a new T3 interaction. TTL bounds how long the room may wait, and provider timeouts or session limits can end a run earlier.
 
-Rooms live under the current OS user’s local state directory. Participants on one machine share this trust boundary. T3 supplies the participant identity. A plain terminal uses its OS session, and standalone scripts can supply `ASIDE_ACTOR` when provider identities are absent. `ASIDE_HOME` selects a separate private state directory. A room ID is an address within that account. The tool leaves model credentials and session ownership with T3.
+Rooms live under the current OS user’s local state directory. Participants on one machine share this trust boundary. T3 supplies the participant identity. A plain terminal uses its OS session. Set a stable `ASIDE_ACTOR` for a script or a peer that shares a provider identity. With a provider identity present, the alias is scoped to that session. Keep the same value across shell calls. Alias seats use room messages and have no native steer address. To resume a pre-upgrade provider seat that ignored a previously set `ASIDE_ACTOR`, unset the variable. `ASIDE_HOME` selects a separate private state directory. A room ID is an address within that account. The tool leaves model credentials and session ownership with T3.
 
 The journal rewrites a bounded snapshot. Up to 500 posts can be configured. Each additional reader increases storage work, and broadcasting every post to every model increases context and inference cost. The field trials used two agents and a host. Room expiry ends delivery. Transcripts remain available to that account.
 

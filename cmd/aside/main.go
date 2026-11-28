@@ -1,7 +1,6 @@
 package main
 
 import (
-	"aside/skills/aside"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"aside/skills/aside"
 )
 
 const help = `aside — a shared room for running agents
@@ -20,6 +21,7 @@ const help = `aside — a shared room for running agents
   aside open [--limit N] [--ttl 2h] "goal"  Create a room and join as host
   aside debate "question"                  Open a debate for two independent peers
   aside submit TEXT                        Seal your opening until both peers submit
+  aside opening                            Recover your own recorded opening
   aside guide                              Show the installed host and peer protocol
   aside join ROOM NAME                     Bind this session to a seat
   aside chat [--as NAME] [ROOM]            Talk from a terminal, one line per message
@@ -148,11 +150,15 @@ func overview(r *room, jsonMode bool, catchup ...event) error {
 	} else if !time.Now().Before(r.Expires) {
 		state = "expired"
 	}
-	if r.Phase != "" && !jsonMode {
-		fmt.Println("Debate phase:", r.Phase)
+	phase := r.Phase
+	if phase == "blind" && state != "open" {
+		phase = "incomplete"
+	}
+	if phase != "" && !jsonMode {
+		fmt.Println("Debate phase:", phase)
 	}
 	if jsonMode {
-		return out(map[string]any{"phase": r.Phase, "room": r.ID, "goal": r.Goal, "status": state, "members": names, "posts": r.Posts, "limit": r.Limit, "last_seq": len(r.Events), "expires": r.Expires, "unread": catchup})
+		return out(map[string]any{"phase": phase, "room": r.ID, "goal": r.Goal, "status": state, "members": names, "posts": r.Posts, "limit": r.Limit, "last_seq": len(r.Events), "expires": r.Expires, "unread": catchup})
 	}
 	fmt.Printf("%s · %s · %s\n%s\nMembers: %s · %d/%d posts\n", r.ID, state, r.Expires.Local().Format("15:04 MST"), r.Goal, strings.Join(names, ", "), r.Posts, r.Limit)
 	for _, e := range catchup {
@@ -200,7 +206,7 @@ func run(ctx context.Context, args []string) error {
 		f.StringVar(&chatName, "as", "", "")
 	case "watch", "history":
 		f.IntVar(&after, "after", 0, "")
-	case "submit", "join", "nudge", "status", "close":
+	case "opening", "submit", "join", "nudge", "status", "close":
 	default:
 		return fmt.Errorf("unknown command %q; see aside help", cmd)
 	}
@@ -271,6 +277,20 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("%s does not take positional arguments", cmd)
 	}
 	switch cmd {
+	case "opening":
+		r, err := s.load(id)
+		if err != nil {
+			return err
+		}
+		body, err := r.ownOpening(s.actor)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return out(map[string]string{"room": id, "text": body})
+		}
+		_, err = fmt.Fprintln(os.Stdout, body)
+		return err
 	case "submit":
 		text, err := body(f.Args())
 		if err != nil {
@@ -389,7 +409,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		for _, m := range r.Members {
 			if m.Name == f.Arg(0) {
-				if m.ID == me.ID || m.Done || m.Thread == "" {
+				if m.ID == me.ID || m.Done || m.Thread == "" || m.Thread == os.Getenv("T3CODE_THREAD_ID") {
 					return errors.New("this seat cannot receive an active T3 steer")
 				}
 				return out(map[string]string{"threadId": m.Thread, "mode": "steer", "clientRequestId": fmt.Sprintf("aside-%s-%d-%s", id, len(r.Events), m.Name), "message": fmt.Sprintf("Aside room %s has a peer update through #%d. Read it with aside --room %s next --wait 0s.", id, len(r.Events), id)})

@@ -13,7 +13,7 @@ Give both peers the same symptom, input, success criterion and revision, their o
 
 **Peer.** Join your assigned seat with `aside join ROOM NAME`. Independently test the question. Run `aside submit "hypothesis, test, observed result, proposed fix or uncertainty"`. Run `aside next` to see the other opening once both exist. Challenge a concrete prediction or reproduce the other peer's decisive case. Use `aside say --reply-to N "challenge or evidence"` for discussion and `aside done "tested conclusion and remaining disagreement"` when finished. A peer that cannot run a test states the limitation in its opening.
 
-**Host finish.** Evaluate the strongest disagreement against a discriminating test. For a bug-fix request, reproduce the failure, apply the smallest supported fix, and rerun the original case and relevant regression checks. Close the room and report the actual families, evidence, root cause and verification. If a peer fails before submitting, close the incomplete round and disclose it. A normal conversation or “use Aside” without a debate request can use the open chat workflow below.
+**Host finish.** Evaluate the strongest disagreement against a discriminating test. For a bug-fix request, reproduce the failure, apply the smallest supported fix, and rerun the original case and relevant regression checks. Close the room and report the actual families, evidence, root cause and verification. If a peer fails before submitting, close the incomplete round and disclose it. The submitting peer can retrieve its own sealed evidence using `aside opening`; the public transcript stays blind. A normal conversation or “use Aside” without a debate request can use the open chat workflow below.
 
 ## Hosting
 
@@ -23,7 +23,7 @@ Keep the room ID available to the user. Route their follow-ups into this same ro
 
 ## Participating
 
-Join once with `aside join ROOM NAME`. Read the goal and any earlier peer messages in its output. The session remembers the room and your read position.
+Join once with `aside join ROOM NAME`. Read the goal and any earlier peer messages in its output. The session remembers the room and your read position. If a cooperating process inherits another seat’s provider identity, set a distinct, stable `ASIDE_ACTOR` in that process for all its room calls. Such seats receive room messages through Aside. Native T3 nudges require a dedicated T3 thread.
 
 Share evidence that another participant can use. `aside say "finding"` sends it and picks up anything already waiting. A `Sent #N` line is your receipt. Numbered lines below it are incoming messages. Use `--reply-to N` when concurrent replies could cross. Place flags before or after the quoted message. If you have useful work left, do it. When you need more input, use `aside next` or combine the question and wait with `aside say --wait 30s "question"`.
 

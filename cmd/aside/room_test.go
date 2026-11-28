@@ -289,3 +289,63 @@ func TestCLIJoinAndSendDrainTheCorrectInbox(t *testing.T) {
 		t.Fatalf("repeated inbox: %q", next)
 	}
 }
+
+func TestExplicitActorScopesAnInheritedSession(t *testing.T) {
+	t.Setenv("ASIDE_HOME", t.TempDir()+"/store")
+	t.Setenv("T3CODE_THREAD_ID", "enclosing")
+	t.Setenv("ASIDE_ACTOR", "")
+	host, err := localStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := host.create("test", 4, time.Minute, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ASIDE_ACTOR", "peer")
+	peer, err := localStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peer.actor == host.actor || peer.thread != "" || host.thread != "enclosing" {
+		t.Fatal("alias must have an independent seat and no shared steer target")
+	}
+	if _, err := peer.join(r.ID, "alias"); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := localStore()
+	if err != nil || resumed.actor != peer.actor {
+		t.Fatal("alias lost its identity")
+	}
+	t.Setenv("T3CODE_THREAD_ID", "another-thread")
+	other, err := localStore()
+	if err != nil || other.actor == peer.actor {
+		t.Fatal("alias escaped its enclosing thread")
+	}
+}
+
+func TestSendAdvancesOnlyACaughtUpCursor(t *testing.T) {
+	host, peer, r := seats(t, 4)
+	if _, _, err := host.inbox(r.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	own, err := host.post(r.ID, "say", "first", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := host.load(r.ID)
+	if err != nil || state.person(host.actor).Seen != own.Seq {
+		t.Fatal("sender requires a redundant cursor write")
+	}
+	pending, err := peer.post(r.ID, "say", "peer finding", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.post(r.ID, "say", "second", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := host.inbox(r.ID, false)
+	if err != nil || len(b.Events) != 1 || b.Events[0].Seq != pending.Seq {
+		t.Fatalf("skipped unread peer evidence: %#v %v", b, err)
+	}
+}
