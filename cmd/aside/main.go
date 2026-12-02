@@ -18,14 +18,14 @@ import (
 
 const help = `aside — a shared room for running agents
 
-  aside open [--limit N] [--ttl 2h] "goal"  Create a room and join as host
+  aside open [--limit N] [--ttl 2h] [--as NAME] "goal"  Create a room and join as host (or NAME)
   aside debate "question"                  Open a debate for two independent peers
   aside submit TEXT                        Seal your opening until both peers submit
   aside opening                            Recover your own recorded opening
   aside guide                              Show the installed host and peer protocol
   aside join ROOM NAME                     Bind this session to a seat
   aside chat [--as NAME] [ROOM]            Talk from a terminal, one line per message
-  aside say [--reply-to N] [--wait 30s] TEXT Send and pick up waiting messages
+  aside say [--reply-to N] [--to NAME,..] [--wait 30s] TEXT  Send and pick up waiting messages
   aside ready [TEXT]                       Stay for follow-ups, optionally sharing a result
   aside next [--wait 30s]                  Receive unread posts, waiting until room expiry
   aside done [TEXT]                        Leave the conversation, optionally with a conclusion
@@ -33,9 +33,12 @@ const help = `aside — a shared room for running agents
   aside history [--after N]                Replay without changing your inbox
   aside watch [--after N]                  Follow the shared transcript
   aside nudge NAME                         Prepare a T3 steer to a joined peer
+  aside rooms [--unread] [--wait 30s]      List this participant's seats and unread posts (no cursor moves)
+  aside listen --participant ID ...        Stream seats with unread posts for participants a host wakes
   aside close                              Close the room as its host
 
 Use --room ID to select a room, --json for structured output, or - to read text from stdin.
+ASIDE_PARTICIPANT=ID gives a participant that is not a provider session (an agent space, a service) one stable seat.
 `
 
 type options struct {
@@ -90,13 +93,17 @@ func parseFlags(f *flag.FlagSet, args []string) error {
 			continue
 		}
 		name, _, hasValue := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(word, "-"), "-"), "=")
-		if f.Lookup(name) == nil {
+		fl := f.Lookup(name)
+		if fl == nil {
 			if name == "h" || name == "help" {
 				return flag.ErrHelp
 			}
 			return fmt.Errorf("unknown flag %s for %s (use -- before literal dash-prefixed text)", word, f.Name())
 		}
 		flags = append(flags, word)
+		if b, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
 		if !hasValue {
 			i++
 			if i == len(args) {
@@ -131,6 +138,9 @@ func writeEvent(w io.Writer, e event) error {
 	ref := ""
 	if e.ReplyTo > 0 {
 		ref = fmt.Sprintf(" ↪ #%d", e.ReplyTo)
+	}
+	if len(e.To) > 0 {
+		ref += " → " + strings.Join(e.To, ",")
 	}
 	_, err := fmt.Fprintf(w, "#%d %s%s%s  %s\n", e.Seq, e.From, kind, ref, e.Text)
 	return err
@@ -186,11 +196,14 @@ func run(ctx context.Context, args []string) error {
 	f.SetOutput(io.Discard)
 	var limit, reply, after int
 	var ttl, wait time.Duration
-	var key, chatName string
+	var key, chatName, to, openAs string
+	var unreadOnly bool
+	var participants multi
 	switch cmd {
 	case "open", "debate":
 		f.IntVar(&limit, "limit", 80, "")
 		f.DurationVar(&ttl, "ttl", 2*time.Hour, "")
+		f.StringVar(&openAs, "as", "host", "")
 	case "say", "ready", "done":
 		if cmd != "done" {
 			if cmd == "ready" {
@@ -200,6 +213,12 @@ func run(ctx context.Context, args []string) error {
 		}
 		f.IntVar(&reply, "reply-to", 0, "")
 		f.StringVar(&key, "key", "", "")
+		f.StringVar(&to, "to", "", "")
+	case "rooms":
+		f.BoolVar(&unreadOnly, "unread", false, "")
+		f.DurationVar(&wait, "wait", 0, "")
+	case "listen":
+		f.Var(&participants, "participant", "")
 	case "next":
 		f.DurationVar(&wait, "wait", maxLifetime, "")
 	case "chat":
@@ -229,7 +248,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		r, err := s.create(goal, limit, ttl, cmd == "debate")
+		r, err := s.createAs(goal, limit, ttl, cmd == "debate", openAs)
 		if err != nil {
 			return err
 		}
@@ -240,6 +259,40 @@ func run(ctx context.Context, args []string) error {
 			}
 		}
 		return overview(r, o.json)
+	}
+	if cmd == "rooms" || cmd == "listen" {
+		if f.NArg() != 0 || o.room != "" {
+			return fmt.Errorf("%s takes no room or positional arguments", cmd)
+		}
+		if cmd == "listen" {
+			if len(participants) == 0 {
+				return errors.New("usage: aside listen --participant ID [--participant ID ...]")
+			}
+			return s.listen(ctx, participants, func(in seatInfo) error {
+				if o.json {
+					return out(in)
+				}
+				_, err := fmt.Printf("%s %s as %s: %d unread (%d for this seat) through #%d\n", in.Participant, in.Room, in.Name, in.Unread, in.Addressed, in.LastSeq)
+				return err
+			})
+		}
+		if wait > 0 && !unreadOnly {
+			return errors.New("--wait requires --unread")
+		}
+		list, err := s.rooms(ctx, unreadOnly, wait)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return out(map[string]any{"rooms": list})
+		}
+		for _, in := range list {
+			fmt.Printf("%s · %s · as %s · %d unread (%d for this seat) · %s\n", in.Room, in.Status, in.Name, in.Unread, in.Addressed, in.Goal)
+		}
+		if len(list) == 0 && unreadOnly {
+			fmt.Println("nothing unread")
+		}
+		return nil
 	}
 	if cmd == "join" {
 		if f.NArg() != 2 {
@@ -313,12 +366,18 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		var sent *event
+		var names []string
+		for _, n := range strings.Split(to, ",") {
+			if n = strings.TrimSpace(n); n != "" {
+				names = append(names, n)
+			}
+		}
 		if cmd == "ready" && f.NArg() == 0 {
-			if key != "" || reply != 0 {
-				return errors.New("--key and --reply-to require a post")
+			if key != "" || reply != 0 || len(names) > 0 {
+				return errors.New("--key, --reply-to and --to require a post")
 			}
 		} else {
-			e, err := s.post(id, cmd, text, key, reply)
+			e, err := s.postTo(id, cmd, text, key, reply, names)
 			if err != nil {
 				return err
 			}
@@ -419,6 +478,12 @@ func run(ctx context.Context, args []string) error {
 	}
 	return nil
 }
+// multi collects a repeated flag.
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
 func displayInbox(b batch) error {
 	for _, e := range b.Events {
 		if err := show(e); err != nil {

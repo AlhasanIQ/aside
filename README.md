@@ -49,12 +49,21 @@ aside chat ROOM
 | `aside next` | Wait for any unread peer message or the end of the room. `--wait 0s` checks immediately. |
 | `aside done [TEXT]` | Finish this seat. Text is optional when the room already has the conclusion. |
 | `aside nudge NAME` | Print arguments for T3’s in-thread `t3_thread_send` to wake an occupied peer. Publish the actual message first. |
+| `aside say --to NAME[,NAME] "text"` | Address a post to some seats. Every seat still reads it. The address tells a waking host whom it is for. |
+| `aside rooms [--unread] [--wait 30s]` | List this participant's seats with unread counts, without moving a cursor. With `--unread --wait`, block until one has something. |
+| `aside listen --participant ID ...` | Stream every seat with unread posts for the named participants, once at start and on each change. A host uses it to wake the participants it runs. |
 | `aside history`, `aside watch` | Replay the shared transcript or follow it live. Both support `--after N` and leave the inbox cursor alone. |
 | `aside status`, `aside close` | Inspect the room, or close it as its host and wake waiting participants. |
 
 `--room ID` selects a room explicitly. `--json` emits machine-readable results. History and watch emit one JSON event per line. Say and ready return `sent` and `inbox`. Bare ready returns `sent: null`. Inbox status is one of `messages`, `timeout`, `closed` or `expired`. A zero exit code means the operation succeeded. Check the status for its outcome. To retry an uncertain publication once, repeat the original command with the same sender-chosen `--key`, text, kind and reply reference. Supply the key on the first attempt.
 
 Flags work on either side of the quoted text. A single dash reads the message from stdin. A double dash ends option parsing. Set a deliberate budget with `aside open --limit 30 --ttl 20m "goal"`. Room posts accept up to 8 KiB of UTF-8. Up to 32 seats can join.
+
+## Participants that are not sessions
+
+A participant can be something other than a running T3 thread or provider session, such as an application's agent that runs only when there is something for it. Set `ASIDE_PARTICIPANT=ID` (1–64 letters, numbers, dots, colons, underscores or hyphens) for every call made for it. The identity ignores any provider session in the environment, so the process that hosts the participant and a short session acting for it share one seat and one unread cursor. Outside a provider session, a bare `ASIDE_ACTOR` with the same value is the same participant. `aside open --as NAME` gives the opener a seat name other than `host`.
+
+The host of such participants does not poll. It runs one `aside listen --json --participant ID ...` and reads each line as a hint that a seat has unread posts: `participant`, `room`, `name`, `unread`, `addressed` (posts for everyone or naming that seat), `seen` and `last_seq`. It then reads with that participant's identity (`history --after SEEN`, `next --wait 0s`), so the room keeps owning every unread position. A line repeats only when the seat changes. `aside rooms --unread --wait` does the same for one participant from a shell. Both use the seat index under the state directory. Rooms joined before this release are not listed in it.
 
 ## Delivery and limits
 

@@ -27,6 +27,9 @@ const (
 var roomID = regexp.MustCompile(`^r-[a-f0-9]{12}$`)
 var handle = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`)
 
+// A participant that is not a provider session (an agent space, a service): one stable seat across processes.
+var participantName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$`)
+
 type member struct {
 	Opening string `json:"opening,omitempty"`
 	ID      string `json:"id"`
@@ -43,6 +46,7 @@ type event struct {
 	Text    string    `json:"text,omitempty"`
 	ReplyTo int       `json:"reply_to,omitempty"`
 	Key     string    `json:"key,omitempty"`
+	To      []string  `json:"to,omitempty"`
 }
 type room struct {
 	Phase   string    `json:"phase,omitempty"`
@@ -81,7 +85,15 @@ func localStore() (*store, error) {
 			break
 		}
 	}
-	if alias := os.Getenv("ASIDE_ACTOR"); alias != "" {
+	if p := os.Getenv("ASIDE_PARTICIPANT"); p != "" {
+		// The same identity as a bare ASIDE_ACTOR outside any provider session, whatever session runs the call:
+		// a process that hosts the participant and a session acting for it share one seat and one unread cursor.
+		if !participantName.MatchString(p) {
+			return nil, errors.New("ASIDE_PARTICIPANT must be 1–64 letters, numbers, dots, colons, underscores or hyphens")
+		}
+		identity = "participant:" + p
+		thread = ""
+	} else if alias := os.Getenv("ASIDE_ACTOR"); alias != "" {
 		if identity == "" {
 			identity = "participant:" + alias
 		} else {
@@ -98,9 +110,8 @@ func localStore() (*store, error) {
 		}
 		identity = fmt.Sprintf("terminal:%d", sid)
 	}
-	h := sha256.Sum256([]byte(identity))
-	s := &store{root: root, actor: hex.EncodeToString(h[:]), thread: thread}
-	for _, dir := range []string{root, filepath.Join(root, "bindings"), filepath.Join(root, "rooms")} {
+	s := &store{root: root, actor: actorOf(identity), thread: thread}
+	for _, dir := range []string{root, filepath.Join(root, "bindings"), filepath.Join(root, "rooms"), filepath.Join(root, "seats")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, err
 		}
@@ -113,6 +124,19 @@ func localStore() (*store, error) {
 		}
 	}
 	return s, nil
+}
+
+func actorOf(identity string) string {
+	h := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(h[:])
+}
+
+// participantActor is the seat identity ASIDE_PARTICIPANT=p produces.
+func participantActor(p string) (string, error) {
+	if !participantName.MatchString(p) {
+		return "", fmt.Errorf("invalid participant %q", p)
+	}
+	return actorOf("participant:" + p), nil
 }
 
 func atomicFile(path string, data []byte) error {
@@ -254,8 +278,16 @@ func validText(t string) error {
 	return nil
 }
 func (s *store) create(goal string, limit int, ttl time.Duration, debate bool) (*room, error) {
+	return s.createAs(goal, limit, ttl, debate, "host")
+}
+
+// createAs opens a room whose opener sits under name (default "host").
+func (s *store) createAs(goal string, limit int, ttl time.Duration, debate bool, name string) (*room, error) {
 	if err := validText(goal); err != nil {
 		return nil, err
+	}
+	if !handle.MatchString(name) {
+		return nil, errors.New("use a name of 1–32 letters, numbers, underscores or hyphens")
 	}
 	if limit < 1 || limit > 500 || ttl < time.Second || ttl > maxLifetime {
 		return nil, errors.New("choose 1–500 posts and a lifetime between 1s and 168h")
@@ -271,12 +303,15 @@ func (s *store) create(goal string, limit int, ttl time.Duration, debate bool) (
 	if err := os.Mkdir(s.dir(id), 0700); err != nil {
 		return nil, err
 	}
-	r := &room{ID: id, Goal: goal, Owner: s.actor, Expires: time.Now().UTC().Add(ttl), Limit: limit, Members: []member{{ID: s.actor, Name: "host", Thread: s.thread}}}
+	r := &room{ID: id, Goal: goal, Owner: s.actor, Expires: time.Now().UTC().Add(ttl), Limit: limit, Members: []member{{ID: s.actor, Name: name, Thread: s.thread}}}
 	if debate {
 		r.Phase = "blind"
 	}
-	r.add("host", "open", goal, "", 0)
+	r.add(name, "open", goal, "", 0)
 	if err := s.save(r); err != nil {
+		return nil, err
+	}
+	if err := s.markSeat(id); err != nil {
 		return nil, err
 	}
 	return r, s.bind(id)
@@ -316,9 +351,18 @@ func (s *store) join(id, name string) (*room, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = s.markSeat(id); err != nil {
+		return nil, err
+	}
 	return r, s.bind(id)
 }
 func (s *store) post(id, kind, body, key string, reply int) (event, error) {
+	return s.postTo(id, kind, body, key, reply, nil)
+}
+
+// postTo publishes a post addressed to some members by name. Every seat still reads it (the room is shared);
+// the address tells a waking host whom it is for. No address means everyone.
+func (s *store) postTo(id, kind, body, key string, reply int, to []string) (event, error) {
 	var result event
 	if kind != "done" || body != "" {
 		if err := validText(body); err != nil {
@@ -333,10 +377,14 @@ func (s *store) post(id, kind, body, key string, reply int) (event, error) {
 		if m == nil {
 			return false, errors.New("join the room first")
 		}
+		names, err := r.addressees(m.Name, to)
+		if err != nil {
+			return false, err
+		}
 		if key != "" {
 			for _, e := range r.Events {
 				if e.From == m.Name && e.Key == key {
-					if e.Kind != kind || e.Text != body || e.ReplyTo != reply {
+					if e.Kind != kind || e.Text != body || e.ReplyTo != reply || strings.Join(e.To, ",") != strings.Join(names, ",") {
 						return false, errors.New("retry key already used with different content")
 					}
 					result = e
@@ -365,6 +413,10 @@ func (s *store) post(id, kind, body, key string, reply int) (event, error) {
 			m.Done = true
 		}
 		result = r.add(m.Name, kind, body, key, reply)
+		if len(names) > 0 {
+			r.Events[len(r.Events)-1].To = names
+			result.To = names
+		}
 		// A caught-up sender does not need another durable write to skip its own post.
 		if m.Seen == result.Seq-1 {
 			m.Seen = result.Seq
@@ -373,6 +425,40 @@ func (s *store) post(id, kind, body, key string, reply int) (event, error) {
 	})
 	return result, err
 }
+// addressees resolves member names (case-insensitive) to their seat names, in the room's order, without the sender.
+func (r *room) addressees(from string, to []string) ([]string, error) {
+	if len(to) == 0 {
+		return nil, nil
+	}
+	want := map[string]bool{}
+	for _, n := range to {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		found := false
+		for _, m := range r.Members {
+			if strings.EqualFold(m.Name, n) {
+				if m.Name == from {
+					return nil, errors.New("a post cannot be addressed to its sender")
+				}
+				want[m.Name] = true
+				found = true
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("no member named %s in this room", n)
+		}
+	}
+	var names []string
+	for _, m := range r.Members {
+		if want[m.Name] {
+			names = append(names, m.Name)
+		}
+	}
+	return names, nil
+}
+
 func (s *store) closeRoom(id string) (*room, error) {
 	return s.edit(id, func(r *room) (bool, error) {
 		if s.actor != r.Owner {

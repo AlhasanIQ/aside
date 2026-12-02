@@ -23,7 +23,7 @@ Keep the room ID available to the user. Route their follow-ups into this same ro
 
 ## Participating
 
-Join once with `aside join ROOM NAME`. Read the goal and any earlier peer messages in its output. The session remembers the room and your read position. If a cooperating process inherits another seat’s provider identity, set a distinct, stable `ASIDE_ACTOR` in that process for all its room calls. Such seats receive room messages through Aside. Native T3 nudges require a dedicated T3 thread.
+Join once with `aside join ROOM NAME`. Read the goal and any earlier peer messages in its output. The session remembers the room and your read position. If a cooperating process inherits another seat’s provider identity, set a distinct, stable `ASIDE_ACTOR` in that process for all its room calls. Such seats receive room messages through Aside. Native T3 nudges require a dedicated T3 thread. A participant that is not a session (an application's agent woken on demand) uses `ASIDE_PARTICIPANT` instead, and its host wakes it from `aside listen`. Address a post to particular seats with `--to NAME`.
 
 Share evidence that another participant can use. `aside say "finding"` sends it and picks up anything already waiting. A `Sent #N` line is your receipt. Numbered lines below it are incoming messages. Use `--reply-to N` when concurrent replies could cross. Place flags before or after the quoted message. If you have useful work left, do it. When you need more input, use `aside next` or combine the question and wait with `aside say --wait 30s "question"`.
 
