@@ -260,7 +260,8 @@ type Hub struct {
 	MaxRooms int
 	opening  sync.Mutex // serialises the count against MaxRooms with the creation it allows
 
-	cut func() bool // tests: stop a commit after the room is saved and before its events are appended
+	cut    func() bool // tests: stop a commit after the room is saved and before its events are appended
+	joined func()      // tests: run between a join and the read that follows it
 }
 
 // Open prepares a private state directory and returns its hub.

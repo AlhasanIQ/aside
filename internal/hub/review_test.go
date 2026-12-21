@@ -752,3 +752,43 @@ func TestARequestForARemovedBoardDoesNotReachItsSuccessor(t *testing.T) {
 		t.Fatalf("a request for the removed board acted on the new one: %+v", v)
 	}
 }
+
+// A join describes the room as of the posts it returns. A round revealed between the two
+// is not shown as sealed above its own answers.
+func TestAJoinDoesNotCallARevealedRoundSealed(t *testing.T) {
+	h, room := debate(t)
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: room, Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: room, Name: "b"})
+	answer(t, h, room, "a", "A")
+	h.joined = func() {
+		h.joined = nil
+		answer(t, h, room, "b", "B") // the last answer reveals the round
+	}
+	res := do(t, h, Request{Op: "join", Actor: who("late"), Room: room, Name: "late", Observer: true})
+	if got := texts(res.Inbox.Events); !strings.Contains(got, "A") || !strings.Contains(got, "B") {
+		t.Fatalf("the test needs the answers in the join's own read: %q", got)
+	}
+	if res.Room.Phase == "blind" || len(res.Room.Pending) != 0 || res.Inbox.Phase == "blind" {
+		t.Fatalf("the answers were returned under a room described as sealed: %+v and %+v", res.Room, res.Inbox)
+	}
+}
+
+// A board that has dropped part of a batch does not pass the rest off as a repeat of it.
+func TestAPartlyRotatedBatchIsNotRepeated(t *testing.T) {
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "log", Text: "notes", Limit: 10})
+	do(t, h, Request{Op: "join", Actor: who("w"), Room: "log", Name: "w"})
+	for i := 1; i <= 12; i++ {
+		say(t, h, "log", "w", fmt.Sprintf("note %d", i))
+	}
+	if b := read(t, h, "log", "p"); len(b.Events) != 12 {
+		t.Fatalf("read %d posts, want 12", len(b.Events))
+	}
+	for i := 13; i <= 21; i++ {
+		say(t, h, "log", "w", fmt.Sprintf("note %d", i))
+	}
+	if got := texts(do(t, h, Request{Op: "history", Actor: who("p"), Room: "log"}).Events); strings.Contains(got, "note 11") || !strings.Contains(got, "note 12") {
+		t.Fatalf("the test needs a board that kept only the end of the batch: %q", got)
+	}
+	refuse(t, h, Gone, Request{Op: "read", Actor: who("p"), Room: "log", Again: true})
+}

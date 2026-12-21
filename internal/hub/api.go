@@ -100,11 +100,22 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 			return &Response{Room: v, Resumed: true}, nil
 		}
 		// A first join, or the retry of one whose answer was lost: the nonce repeats its catch-up.
+		if h.joined != nil {
+			h.joined()
+		}
 		b, _, err := h.read(actor, q.Room, readOpts{nonce: q.Nonce, mark: q.Nonce != ""}, true)
+		if err != nil {
+			return nil, err
+		}
 		if b.Status == "waiting" {
 			b.Status = "timeout"
 		}
-		return &Response{Room: v, Inbox: &b}, err
+		// The room is described as of the posts just read, never as it was before them: a
+		// round revealed in between must not be shown as sealed above its own answers.
+		if v, err = h.status(actor, q.Room); err != nil {
+			return nil, err
+		}
+		return &Response{Room: v, Inbox: &b}, nil
 	case "post":
 		e, err := h.post(actor, q)
 		return &Response{Sent: e}, err

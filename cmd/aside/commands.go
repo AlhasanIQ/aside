@@ -242,6 +242,10 @@ func runJoin(ctx context.Context, a *app, args []string) error {
 			return err
 		}
 		inbox = r.Inbox
+		// Describe the room as of the posts just read, not as it was before them.
+		if res, err = a.c.do(ctx, &hub.Request{Op: "status", Room: ref.room, Actor: actor}); err != nil {
+			return err
+		}
 	}
 	ref.name = res.Room.Seat
 	remembered := a.id.remember(ref)

@@ -406,8 +406,13 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 		if err != nil {
 			return Batch{}, nil, err
 		}
-		if again.To.Seq > again.From.Seq && (len(entries) == 0 || entries[0].Seq > again.To.Seq) {
-			return Batch{}, nil, fail(Gone, "%s no longer keeps the posts of that read (#%d to #%d); aside history shows what it holds", id, again.From.Seq+1, again.To.Seq)
+		// A board may have dropped some of that batch since. Part of it is not a repeat of it.
+		want := again.From.Seq + 1
+		for i := 0; i < len(entries) && entries[i].Seq == want && want <= again.To.Seq; i++ {
+			want++
+		}
+		if want <= again.To.Seq {
+			return Batch{}, nil, fail(Gone, "%s no longer keeps all the posts of that read (#%d to #%d); aside history shows what it holds", id, again.From.Seq+1, again.To.Seq)
 		}
 		for i := range entries {
 			switch e := &entries[i]; {
