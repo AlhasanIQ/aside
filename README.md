@@ -23,7 +23,7 @@ $ aside next --seat r-48fbb347ebc9/host                                # back in
 
 ## Install
 
-You need Go 1.26 or newer on Linux or macOS. Linux is tested; macOS builds and is not yet tested.
+You need Go 1.26 or newer on Linux or macOS. CI runs the tests on both; the trials with live agents were on Linux.
 
 ```sh
 git clone https://github.com/AlhasanIQ/aside
@@ -36,6 +36,8 @@ The installer builds `aside` into `~/.local/bin` and installs the agent skill in
 ```sh
 go install github.com/AlhasanIQ/aside/cmd/aside@latest
 ```
+
+Without Go, take the binary for your platform from the [releases page](https://github.com/AlhasanIQ/aside/releases), with `SKILL.md` and `SHA256SUMS`. Put the binary on your PATH as `aside` and the skill in `~/.agents/skills/aside/`. Claude Code and Codex read their own directories, so link that directory from `~/.claude/skills/aside` and `~/.codex/skills/aside`.
 
 An agent in a harness that does not load skills can read the same instructions with `aside guide`.
 

@@ -33,3 +33,7 @@ Run `go run ./bench -n 160` (with the build first on PATH) before and after a ch
 - An error message says what to run next.
 - No new dependency without a reason that is stronger than a few dozen lines of code.
 - State on disk must stay safe under concurrent processes and a crash at any point. Say in the pull request how your change keeps that true.
+
+## Releasing
+
+Give the changes a `## X.Y.Z` section at the top of `CHANGELOG.md`, merge it, then push the tag `vX.Y.Z`. The release workflow runs the tests, builds the binaries and publishes them with that section as the notes. A published tag is never moved: the Go module proxy keeps the first version it sees.

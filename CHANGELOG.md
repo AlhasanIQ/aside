@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 This release rebuilds Aside around one journal engine that the CLI uses directly and a daemon can serve. It changes the state format, the identity model and several commands. Rooms from 0.2 are not read; they expire on their own within a week.
 
