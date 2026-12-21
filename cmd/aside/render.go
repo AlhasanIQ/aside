@@ -56,11 +56,21 @@ func (a *app) batch(b *hub.Batch) {
 	if b.More > 0 {
 		more = fmt.Sprintf("; %d more unread: run aside next", b.More)
 	}
+	// An agent that has answered a sealed round waits for its reveal. Say whether that has happened.
+	round := ""
+	switch {
+	case b.Phase == "blind" && len(b.Pending) > 0:
+		round = ". The round is still sealed, waiting for " + strings.Join(b.Pending, ", ")
+	case b.Phase == "blind":
+		round = ". The round is still sealed"
+	case b.Revealed:
+		round = ". The round is revealed"
+	}
 	switch b.Status {
 	case "messages":
-		fmt.Fprintf(a.out, "-- %d new for %s, read through #%d%s\n", len(b.Events), seat, b.Through, more)
+		fmt.Fprintf(a.out, "-- %d new for %s, read through #%d%s%s\n", len(b.Events), seat, b.Through, more, round)
 	case "timeout":
-		fmt.Fprintf(a.out, "-- timeout: nothing new for %s after #%d. The seat stays active\n", seat, b.Through)
+		fmt.Fprintf(a.out, "-- timeout: nothing new for %s after #%d. The seat stays active%s\n", seat, b.Through, round)
 	case "closed":
 		fmt.Fprintf(a.out, "-- closed: %s has ended%s\n", b.Room, more)
 	case "expired":

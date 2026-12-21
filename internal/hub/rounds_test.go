@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+// answer reads a seat's inbox, as an agent does to learn the question, then submits.
+func answer(t *testing.T, h *Hub, room, seat, text string) *View {
+	t.Helper()
+	read(t, h, room, seat)
+	return do(t, h, Request{Op: "submit", Actor: who(seat), Room: room, Text: text}).Room
+}
+
 func debate(t *testing.T) (*Hub, string) {
 	t.Helper()
 	h := newHub(t)
@@ -95,7 +102,9 @@ func TestRoundInARunningRoom(t *testing.T) {
 	say(t, h, room, "dave", "seats outside the round can still talk")
 	refuse(t, h, Denied, Request{Op: "post", Actor: who("dave"), Room: room, Text: "psst", To: []string{"peer"}, Private: true})
 	refuse(t, h, Denied, Request{Op: "submit", Actor: who("dave"), Room: room, Text: "not asked"})
-	do(t, h, Request{Op: "submit", Actor: who("peer"), Room: room, Text: "yes"})
+	// An answer is to a question its author has read.
+	refuse(t, h, Conflict, Request{Op: "submit", Actor: who("peer"), Room: room, Text: "yes"})
+	answer(t, h, room, "peer", "yes")
 	// A seat that leaves without answering stops holding the round.
 	do(t, h, Request{Op: "post", Actor: who("carol"), Room: room, Kind: "done"})
 	v = do(t, h, Request{Op: "status", Room: room}).Room
@@ -105,13 +114,14 @@ func TestRoundInARunningRoom(t *testing.T) {
 	if b := read(t, h, room, "dave"); !strings.HasSuffix(texts(b.Events), "ship it?||yes") {
 		t.Fatalf("dave should see the question, carol leaving and the answer: %q", texts(b.Events))
 	}
+	read(t, h, room, "peer")
 	// The opener can end a stalled round with what it has.
 	do(t, h, Request{Op: "round", Actor: who("host"), Room: room, Text: "second question", To: []string{"peer", "dave"}})
-	do(t, h, Request{Op: "submit", Actor: who("dave"), Room: room, Text: "dave's view"})
+	answer(t, h, room, "dave", "dave's view")
 	refuse(t, h, Denied, Request{Op: "reveal", Actor: who("dave"), Room: room})
 	do(t, h, Request{Op: "reveal", Actor: who("host"), Room: room})
 	refuse(t, h, Gone, Request{Op: "submit", Actor: who("peer"), Room: room, Text: "after the reveal"})
-	if b := read(t, h, room, "peer"); !strings.HasSuffix(texts(b.Events), "second question|dave's view") {
+	if b := read(t, h, room, "peer"); texts(b.Events) != "second question|dave's view" {
 		t.Fatalf("forced reveal: %q", texts(b.Events))
 	}
 }
@@ -152,7 +162,7 @@ func TestBoardKeepsRecentPostsAndSeats(t *testing.T) {
 		t.Fatal("a board seat could not come back")
 	}
 	say(t, h, "team", "w", "back again")
-	if list := do(t, h, Request{Op: "boards"}).Rooms; len(list) != 1 || list[0].Room != "team" || len(list[0].Members) != 2 {
+	if list := do(t, h, Request{Op: "boards"}).Rooms; len(list) != 1 || list[0].Room != "team" || list[0].Seats != 2 || len(list[0].Members) != 0 {
 		t.Fatalf("boards: %+v", list)
 	}
 }

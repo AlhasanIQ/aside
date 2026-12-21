@@ -10,53 +10,29 @@ import (
 // independent estimate or a second opinion taken mid-conversation.
 
 // reveal ends a complete round, or with force an incomplete one, and returns
-// the answer events to append. revealed is false when the round stays sealed.
-func (h *Hub) reveal(r *room, force bool) (answers []Event, revealed bool, err error) {
+// the answers to publish. revealed is false when the round stays sealed.
+func (r *room) reveal(force bool) (answers []*Event, revealed bool) {
 	rd := r.Round
 	if rd == nil || !rd.Open {
-		return nil, false, nil
+		return nil, false
 	}
 	if !force {
 		if len(rd.Of) < rd.Need {
-			return nil, false, nil
+			return nil, false
 		}
 		for _, n := range rd.Of {
 			if _, ok := rd.Sealed[n]; !ok {
-				return nil, false, nil
+				return nil, false
 			}
-		}
-	}
-	// A crash after the answers were appended and before the room was saved leaves the round
-	// looking sealed. Answers already in the journal are not published twice.
-	after, err := h.readLog(r.ID, pos{Seq: rd.Seq})
-	if err != nil {
-		return nil, false, err
-	}
-	published := map[string]bool{}
-	for _, e := range after {
-		if e.Kind == "answer" && e.ReplyTo == rd.Seq {
-			published[e.From] = true
 		}
 	}
 	rd.Open = false
 	for _, n := range rd.Of {
-		if text, ok := rd.Sealed[n]; ok && !published[n] {
-			answers = append(answers, Event{From: n, Kind: "answer", Text: text, ReplyTo: rd.Seq})
+		if text, ok := rd.Sealed[n]; ok {
+			answers = append(answers, &Event{From: n, Kind: "answer", Text: text, ReplyTo: rd.Seq})
 		}
 	}
-	return answers, true, nil
-}
-
-// publish appends the answers of a round that was just revealed.
-func (h *Hub) publish(r *room, hd *head, answers []Event) error {
-	if len(answers) == 0 {
-		return nil
-	}
-	events := make([]*Event, len(answers))
-	for i := range answers {
-		events[i] = &answers[i]
-	}
-	return h.append(r.ID, hd, r.keep(), events...)
+	return answers, true
 }
 
 // startRound opens a sealed round among the named seats, or every other active seat.
@@ -64,13 +40,19 @@ func (h *Hub) startRound(actor string, q *Request) (*View, error) {
 	if err := checkText(q.Text); err != nil {
 		return nil, err
 	}
-	r, hd, err := h.edit(q.Room, func(r *room, hd *head) (bool, error) {
+	if err := checkKey(q.Key); err != nil {
+		return nil, err
+	}
+	r, hd, err := h.edit(q.Room, func(r *room, hd *head, t *tx) (bool, error) {
 		if err := r.active(); err != nil {
 			return false, err
 		}
 		m := r.member(actor)
 		if m == nil || actor != r.Owner {
 			return false, fail(Denied, "only the seat that opened %s can start a sealed round", r.ID)
+		}
+		if r.applied(q.Key) {
+			return false, nil // a retry of the request that started the round
 		}
 		if r.Round != nil && r.Round.Open {
 			return false, fail(Conflict, "a sealed round is already open in %s; publish what it has with aside reveal", r.ID)
@@ -97,10 +79,11 @@ func (h *Hub) startRound(actor string, q *Request) (*View, error) {
 		if !r.Board && hd.Posts+1+len(of) > r.Limit {
 			return false, fail(Limit, "%s has %d of %d posts left, too few for a question and %d answers", r.ID, r.Limit-hd.Posts, r.Limit, len(of))
 		}
-		ask := &Event{From: m.Name, Kind: "round", Text: q.Text, To: of}
-		if err := h.append(r.ID, hd, r.keep(), ask); err != nil {
-			return false, err
+		if r.Board && 1+len(of) > r.Limit {
+			return false, fail(Limit, "board %s keeps %d posts, too few for a question and %d answers", r.ID, r.Limit, len(of))
 		}
+		ask := &Event{From: m.Name, Kind: "round", Text: q.Text, To: of}
+		t.add(ask)
 		r.Round = &round{Seq: ask.Seq, Need: len(of), Of: of, Sealed: map[string]string{}, Open: true}
 		h.touch(r.ID, m.Name)
 		return true, nil
@@ -125,10 +108,16 @@ func (h *Hub) submit(actor string, q *Request) (*View, error) {
 	if err := checkText(q.Text); err != nil {
 		return nil, err
 	}
-	r, hd, err := h.edit(q.Room, func(r *room, hd *head) (bool, error) {
+	if err := checkKey(q.Key); err != nil {
+		return nil, err
+	}
+	r, hd, err := h.edit(q.Room, func(r *room, hd *head, t *tx) (bool, error) {
 		m := r.member(actor)
 		if m == nil {
 			return false, fail(Denied, "no seat in %s for this caller; join with: aside join %s NAME", r.ID, r.ID)
+		}
+		if r.applied(q.Key) {
+			return false, nil // a retry of a request that was recorded, even if a later round has begun
 		}
 		rd := r.Round
 		if rd == nil {
@@ -149,13 +138,16 @@ func (h *Hub) submit(actor string, q *Request) (*View, error) {
 		if err := r.active(); err != nil {
 			return false, err
 		}
-		rd.Sealed[m.Name] = q.Text
-		answers, _, err := h.reveal(r, false)
-		if err != nil {
-			return false, err
+		// An answer belongs to the question its author has read. A command repeated after its
+		// round ended must not land in the next one.
+		if h.loadCursor(r.ID, m.Name).Seen.Seq < rd.Seq {
+			return false, fail(Conflict, "a sealed round started at #%d and this seat has not read its question: run aside next, then submit your answer to it", rd.Seq)
 		}
+		rd.Sealed[m.Name] = q.Text
+		answers, _ := r.reveal(false)
+		t.add(answers...)
 		h.touch(r.ID, m.Name)
-		return true, h.publish(r, hd, answers)
+		return true, nil
 	})
 	if err != nil {
 		return nil, err
@@ -164,10 +156,16 @@ func (h *Hub) submit(actor string, q *Request) (*View, error) {
 }
 
 // forceReveal lets the opener end a round that a missing seat is holding up.
-func (h *Hub) forceReveal(actor, id string) (*View, error) {
-	r, hd, err := h.edit(id, func(r *room, hd *head) (bool, error) {
+func (h *Hub) forceReveal(actor string, q *Request) (*View, error) {
+	if err := checkKey(q.Key); err != nil {
+		return nil, err
+	}
+	r, hd, err := h.edit(q.Room, func(r *room, hd *head, t *tx) (bool, error) {
 		if r.member(actor) == nil || actor != r.Owner {
 			return false, fail(Denied, "only the seat that opened %s can reveal a round early", r.ID)
+		}
+		if r.applied(q.Key) {
+			return false, nil // a retry of a reveal that was made; a round begun since stays sealed
 		}
 		if r.Round == nil || !r.Round.Open {
 			return false, fail(Invalid, "%s has no sealed round to reveal", r.ID)
@@ -176,11 +174,9 @@ func (h *Hub) forceReveal(actor, id string) (*View, error) {
 			// What was sealed when the room ended stays sealed: its authors did not agree to more.
 			return false, fail(Gone, "%s ended with its round incomplete, so its answers stay sealed; each author can read its own with aside submit --show", r.ID)
 		}
-		answers, _, err := h.reveal(r, true)
-		if err != nil {
-			return false, err
-		}
-		return true, h.publish(r, hd, answers)
+		answers, _ := r.reveal(true)
+		t.add(answers...)
+		return true, nil
 	})
 	if err != nil {
 		return nil, err
@@ -190,7 +186,7 @@ func (h *Hub) forceReveal(actor, id string) (*View, error) {
 
 // own returns only the caller's answer, including from a round that never completed.
 func (h *Hub) own(actor, id string) (string, error) {
-	r, err := h.load(id)
+	r, err := h.settled(id)
 	if err != nil {
 		return "", err
 	}

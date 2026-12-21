@@ -28,6 +28,8 @@ type flags struct {
 	json bool
 	room string
 	seat string
+	// roomEnv and seatEnv mark a selector that came from the environment, not the command line.
+	roomEnv, seatEnv bool
 
 	limit, reply, after, last, thread, peers int
 	ttl, older, retain                       time.Duration
@@ -206,7 +208,7 @@ func usage(w io.Writer) {
 Every command takes:
   --seat ROOM/NAME   act as this seat (or set ASIDE_SEAT); printed by join and open
   --room ROOM        select a room when you only read it
-  --json             one JSON object, or one per line for watch and listen
+  --json             one JSON object, or one per line for history, watch and listen
 
 aside help COMMAND shows flags and examples. aside guide explains how to run a conversation.
 `)
@@ -434,9 +436,10 @@ func run(ctx context.Context, args []string, o *flags, out io.Writer) error {
 		if o.seat != "" {
 			o.room = ""
 		}
+		o.seatEnv, o.roomEnv = o.seat != "", o.room != ""
 	case o.seat == "" && !strings.HasPrefix(os.Getenv("ASIDE_SEAT"), o.room+"/"):
 	case o.seat == "":
-		o.seat = os.Getenv("ASIDE_SEAT")
+		o.seat, o.seatEnv = os.Getenv("ASIDE_SEAT"), true
 	}
 	id, err := loadIdent()
 	if err != nil {
@@ -447,6 +450,8 @@ func run(ctx context.Context, args []string, o *flags, out io.Writer) error {
 		return err
 	}
 	defer a.c.close()
+	// Credentials and remembered seats belong to one hub. Which hub is asked only when one is needed.
+	id.scope = func() (string, error) { return a.c.scope(ctx) }
 	return c.run(ctx, a, f.Args())
 }
 

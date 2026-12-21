@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -18,7 +20,7 @@ import (
 //
 //	room.json   membership, sealed-round state and lifetime; replaced atomically, rarely
 //	log         the journal, one JSON event per line, append-only
-//	head        the last sequence number, post count and log size; a cache of the log
+//	head        the last sequence number, post counts and log size; a cache of the log
 //	lock        the writer lock
 //	cur.NAME    one seat's read cursor, written only by that seat
 //	rd.NAME     held (flock) while that seat's cursor is being read and moved
@@ -26,8 +28,17 @@ import (
 //
 // A post appends one line and syncs it. Nothing rewrites the transcript, and a
 // read costs only the bytes after the reader's cursor.
+//
+// A change to the room that also publishes events (a join, a reveal, a close)
+// saves the room first, with those events recorded as pending, and appends
+// them second. Whoever next takes the writer lock finishes an append that a
+// crash cut short, so the room and its journal never disagree.
+
+// roomFormat marks room.json. Release 0.2 wrote no marker and a different layout.
+const roomFormat = 1
 
 type room struct {
+	Format  int       `json:"format"`
 	ID      string    `json:"room"`
 	Board   bool      `json:"board,omitempty"`
 	Goal    string    `json:"goal"`
@@ -38,6 +49,30 @@ type room struct {
 	Closed  time.Time `json:"closed,omitzero"`
 	Members []member  `json:"members"`
 	Round   *round    `json:"round,omitempty"`
+	Keys    []string  `json:"keys,omitempty"`    // retry keys of recent round changes, oldest first
+	Pending *pending  `json:"pending,omitempty"` // events this save is about to publish
+}
+
+// pending is the journal append that belongs to the saved state of a room.
+type pending struct {
+	After  int     `json:"after"` // the journal's last sequence number before these events
+	Events []Event `json:"events"`
+}
+
+const keptKeys = 32
+
+// applied reports whether a retried round change was already made, and remembers a new one.
+func (r *room) applied(key string) bool {
+	if key == "" {
+		return false
+	}
+	if slices.Contains(r.Keys, key) {
+		return true
+	}
+	if r.Keys = append(r.Keys, key); len(r.Keys) > keptKeys {
+		r.Keys = r.Keys[len(r.Keys)-keptKeys:]
+	}
+	return false
 }
 
 type member struct {
@@ -113,11 +148,15 @@ func (r *room) seats() int {
 
 // head caches what a writer needs to know about the log.
 type head struct {
-	Seq   int   `json:"seq"`
-	First int   `json:"first"`
-	Posts int   `json:"posts"`
-	Size  int64 `json:"size"`
+	V       int   `json:"v"`
+	Seq     int   `json:"seq"`
+	First   int   `json:"first"`
+	Posts   int   `json:"posts"`   // events in the log that spend a room's budget
+	Content int   `json:"content"` // events in the log that reach inboxes; a board's retention counts these
+	Size    int64 `json:"size"`
 }
+
+const headVersion = 1
 
 // pos is a place in a log: the last event consumed and the byte after it.
 // Ino detects a rotated log, whose offsets mean something else.
@@ -132,12 +171,36 @@ type entry struct {
 	end pos
 }
 
-// cursor is a seat's read position. Prev is where the last delivered batch
-// started, so a batch whose output was lost can be read again.
+// cursor is a seat's read position, with the bounds of its last few delivered
+// batches so that one whose output was lost can be read again, unchanged.
 type cursor struct {
-	Seen  pos    `json:"seen"`
-	Prev  pos    `json:"prev"`
+	Seen pos    `json:"seen"`
+	Last []mark `json:"last,omitempty"` // newest first
+}
+
+// mark is one delivered batch: the posts after From up to To.
+type mark struct {
 	Nonce string `json:"nonce,omitempty"`
+	From  pos    `json:"from"`
+	To    pos    `json:"to"`
+}
+
+const keptMarks = 4
+
+func (c *cursor) find(nonce string) *mark {
+	for i := range c.Last {
+		if nonce != "" && c.Last[i].Nonce == nonce {
+			return &c.Last[i]
+		}
+	}
+	return nil
+}
+
+func (c *cursor) remember(m mark) {
+	c.Last = append([]mark{m}, c.Last...)
+	if len(c.Last) > keptMarks {
+		c.Last = c.Last[:keptMarks]
+	}
 }
 
 func (h *Hub) dir(id string) string        { return filepath.Join(h.root, "rooms", id) }
@@ -207,24 +270,77 @@ func (h *Hub) load(id string) (*room, error) {
 	if err != nil {
 		return nil, err
 	}
+	switch format, _, err := formatOf(data); {
+	case err != nil:
+		return nil, fmt.Errorf("the metadata of %s is damaged: %w", id, err)
+	case format == 0:
+		return nil, fail(Gone, "%s was written by release 0.2 of Aside, which this version does not read; it is left untouched and removed after it expires", id)
+	case format != roomFormat:
+		return nil, fail(Gone, "%s was written by a newer version of Aside; upgrade aside to use it", id)
+	}
 	var r room
 	if err = json.Unmarshal(data, &r); err != nil {
-		// Most likely a room written by an older release, whose format this one does not read.
-		return nil, fail(Gone, "%s was written by another version of Aside and cannot be read by this one; it is removed after it expires", id)
+		return nil, fmt.Errorf("the metadata of %s is damaged: %w", id, err)
 	}
 	return &r, nil
 }
 
-func (h *Hub) save(r *room) error {
+// formatOf reads the format marker of a room's metadata. Format 0 is a room
+// written by release 0.2, and expires is when that room ends.
+func formatOf(data []byte) (format int, expires time.Time, err error) {
+	var probe struct {
+		Format  int       `json:"format"`
+		Room    string    `json:"room"`
+		Expires time.Time `json:"expires"`
+	}
+	if err = json.Unmarshal(data, &probe); err == nil && probe.Room == "" {
+		err = errors.New("it names no room")
+	}
+	return probe.Format, probe.Expires, err
+}
+
+// settled loads a room for reading. A room whose last change was cut short is completed first.
+func (h *Hub) settled(id string) (*room, error) {
+	r, err := h.load(id)
+	if err != nil || r.Pending == nil {
+		return r, err
+	}
+	r, _, err = h.edit(id, func(*room, *head, *tx) (bool, error) { return false, nil })
+	return r, err
+}
+
+func (h *Hub) save(r *room, durable bool) error {
+	r.Format = roomFormat
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(h.file(r.ID, "room.json"), data, true)
+	return writeAtomic(h.file(r.ID, "room.json"), data, durable)
 }
 
-// edit runs change under the writer lock and saves the room if it asks to.
-func (h *Hub) edit(id string, change func(r *room, hd *head) (save bool, err error)) (*room, head, error) {
+// tx collects the events one change publishes. They get their sequence numbers
+// when added and reach the journal only if the change succeeds.
+type tx struct {
+	seq    int
+	now    time.Time
+	events []*Event
+}
+
+func (t *tx) add(events ...*Event) {
+	for _, e := range events {
+		t.seq++
+		e.Seq, e.Time = t.seq, t.now
+		t.events = append(t.events, e)
+	}
+}
+
+func newTx(hd *head) *tx {
+	return &tx{seq: hd.Seq, now: time.Now().UTC().Truncate(time.Millisecond)}
+}
+
+// edit runs change under the writer lock, then publishes the events it added
+// and saves the room if it asks to.
+func (h *Hub) edit(id string, change func(r *room, hd *head, t *tx) (save bool, err error)) (*room, head, error) {
 	unlock, err := h.lock(id)
 	if err != nil {
 		return nil, head{}, err
@@ -238,14 +354,66 @@ func (h *Hub) edit(id string, change func(r *room, hd *head) (save bool, err err
 	if err != nil {
 		return nil, head{}, err
 	}
-	save, err := change(r, &hd)
+	if err = h.finish(r, &hd); err != nil {
+		return nil, hd, err
+	}
+	t := newTx(&hd)
+	save, err := change(r, &hd, t)
 	if err != nil {
 		return nil, hd, err
 	}
-	if save {
-		err = h.save(r)
+	switch {
+	case len(t.events) == 0:
+		if save {
+			err = h.save(r, true)
+		}
+	case !save:
+		err = h.append(id, &hd, r.keep(), t.events)
+	default:
+		err = h.commit(r, &hd, t.events)
 	}
 	return r, hd, err
+}
+
+// commit makes a change to a room and the events it publishes durable as one:
+// the room first, naming the events, then the events.
+func (h *Hub) commit(r *room, hd *head, events []*Event) error {
+	r.Pending = &pending{After: hd.Seq, Events: make([]Event, len(events))}
+	for i, e := range events {
+		r.Pending.Events[i] = *e
+	}
+	if err := h.save(r, true); err != nil {
+		return err
+	}
+	if h.cut != nil && h.cut() {
+		return errors.New("cut short by a test")
+	}
+	if err := h.append(r.ID, hd, r.keep(), events); err != nil {
+		return err
+	}
+	// Clearing the mark need not survive a crash: finish would find the events already appended.
+	r.Pending = nil
+	_ = h.save(r, false)
+	return nil
+}
+
+// finish completes a commit that a crash cut short after the room was saved.
+func (h *Hub) finish(r *room, hd *head) error {
+	p := r.Pending
+	if p == nil {
+		return nil
+	}
+	if missing := min(p.After+len(p.Events)-hd.Seq, len(p.Events)); missing > 0 {
+		events := make([]*Event, 0, missing)
+		for i := len(p.Events) - missing; i < len(p.Events); i++ {
+			events = append(events, &p.Events[i])
+		}
+		if err := h.append(r.ID, hd, r.keep(), events); err != nil {
+			return err
+		}
+	}
+	r.Pending = nil
+	return h.save(r, false)
 }
 
 // head returns the log summary. Call it under the writer lock: a summary that
@@ -258,7 +426,7 @@ func (h *Hub) head(id string) (head, error) {
 		return head{}, err
 	}
 	var hd head
-	if data, err := os.ReadFile(h.file(id, "head")); err == nil && json.Unmarshal(data, &hd) == nil && hd.Size == size {
+	if data, err := os.ReadFile(h.file(id, "head")); err == nil && json.Unmarshal(data, &hd) == nil && hd.V == headVersion && hd.Size == size {
 		return hd, nil
 	}
 	return h.rebuild(id)
@@ -277,8 +445,14 @@ func (h *Hub) rebuild(id string) (head, error) {
 		}
 		data = data[:end]
 	}
-	hd := head{Size: int64(len(data))}
-	for _, e := range parse(data, pos{}) {
+	hd := summarize(parse(data, pos{}))
+	hd.Size = int64(len(data))
+	return hd, h.saveHead(id, hd)
+}
+
+func summarize(entries []entry) head {
+	hd := head{V: headVersion}
+	for _, e := range entries {
 		if hd.First == 0 {
 			hd.First = e.Seq
 		}
@@ -286,8 +460,11 @@ func (h *Hub) rebuild(id string) (head, error) {
 		if counted(e.Kind) {
 			hd.Posts++
 		}
+		if delivered(e.Kind) {
+			hd.Content++
+		}
 	}
-	return hd, h.saveHead(id, hd)
+	return hd
 }
 
 func (h *Hub) saveHead(id string, hd head) error {
@@ -295,23 +472,29 @@ func (h *Hub) saveHead(id string, hd head) error {
 	return os.WriteFile(h.file(id, "head"), data, 0o600)
 }
 
-// append adds events to the journal under the writer lock and returns once they are durable.
-// A board passes keep to bound its journal to between keep and 2*keep events.
-func (h *Hub) append(id string, hd *head, keep int, events ...*Event) error {
+// encode writes one journal line. HTML escaping is off: it would triple the size of "<" and "&".
+func encode(buf *bytes.Buffer, e *Event) error {
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(e)
+}
+
+// append adds numbered events to the journal under the writer lock and returns once they are durable.
+// A board passes keep to bound its journal to between keep and 2*keep posts.
+func (h *Hub) append(id string, hd *head, keep int, events []*Event) error {
 	var buf bytes.Buffer
-	now := time.Now().UTC().Truncate(time.Millisecond)
 	next := *hd
+	next.V = headVersion
 	for _, e := range events {
-		next.Seq++
-		e.Seq, e.Time = next.Seq, now
-		line, err := json.Marshal(e)
-		if err != nil {
+		if err := encode(&buf, e); err != nil {
 			return err
 		}
-		buf.Write(line)
-		buf.WriteByte('\n')
+		next.Seq = e.Seq
 		if counted(e.Kind) {
 			next.Posts++
+		}
+		if delivered(e.Kind) {
+			next.Content++
 		}
 	}
 	if next.First == 0 {
@@ -332,8 +515,8 @@ func (h *Hub) append(id string, hd *head, keep int, events ...*Event) error {
 		return err
 	}
 	next.Size += int64(buf.Len())
-	if keep > 0 && next.Seq-next.First+1 > 2*keep {
-		if err = h.rotate(id, &next, keep); err != nil {
+	if keep > 0 && next.Content > 2*keep {
+		if next, err = h.rotate(id, keep); err != nil {
 			return err
 		}
 	}
@@ -341,27 +524,33 @@ func (h *Hub) append(id string, hd *head, keep int, events ...*Event) error {
 	return h.saveHead(id, next)
 }
 
-// rotate rewrites a board's journal with its newest keep events. Sequence numbers never restart.
-func (h *Hub) rotate(id string, hd *head, keep int) error {
+// rotate rewrites a board's journal from its keep-th newest post on. Joins and other
+// events that are not posts do not count, so they cannot push notes out. Sequence
+// numbers never restart.
+func (h *Hub) rotate(id string, keep int) (head, error) {
 	path := h.file(id, "log")
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return head{}, err
 	}
-	var buf bytes.Buffer
-	first := hd.Seq - keep + 1
-	start := 0
-	for _, e := range parse(data, pos{}) {
-		if e.Seq >= first {
-			buf.Write(data[start:e.end.Off])
+	entries := parse(data, pos{})
+	from, posts := len(entries), 0
+	for i := len(entries) - 1; i >= 0 && posts < keep; i-- {
+		if delivered(entries[i].Kind) {
+			posts++
+			from = i
 		}
-		start = int(e.end.Off)
 	}
-	if err = writeAtomic(path, buf.Bytes(), true); err != nil {
-		return err
+	var start int64
+	if from > 0 {
+		start = entries[from-1].end.Off
 	}
-	hd.First, hd.Size = first, int64(buf.Len())
-	return nil
+	if err = writeAtomic(path, data[start:], true); err != nil {
+		return head{}, err
+	}
+	hd := summarize(entries[from:])
+	hd.Size = int64(len(data)) - start
+	return hd, nil
 }
 
 // parse decodes the complete lines of data, which starts at base in its log.

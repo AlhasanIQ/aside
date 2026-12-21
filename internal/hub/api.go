@@ -64,7 +64,8 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 	}
 	switch q.Op {
 	case "ping":
-		return &Response{Version: Version}, nil
+		id, err := h.ID()
+		return &Response{Version: Version, Hub: id}, err
 	case "boards":
 		list, err := h.boards()
 		return &Response{Rooms: list}, err
@@ -90,12 +91,12 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 		v, err := h.open(actor, q)
 		return &Response{Room: v}, err
 	case "join":
-		v, resumed, err := h.join(actor, q)
+		v, resumed, _, err := h.join(actor, q)
 		if err != nil {
 			return nil, err
 		}
-		if resumed && (q.Nonce == "" || h.loadCursor(q.Room, v.Seat).Nonce != q.Nonce) {
-			// The seat existed: its unread posts stay unread until the caller shows it is the same seat by reading.
+		if resumed {
+			// The caller came back to its seat: what it has not read stays unread until it reads.
 			return &Response{Room: v, Resumed: true}, nil
 		}
 		// A first join, or the retry of one whose answer was lost: the nonce repeats its catch-up.
@@ -121,7 +122,7 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 		v, err := h.submit(actor, q)
 		return &Response{Room: v}, err
 	case "reveal":
-		v, err := h.forceReveal(actor, q.Room)
+		v, err := h.forceReveal(actor, q)
 		return &Response{Room: v}, err
 	case "status":
 		v, err := h.status(actor, q.Room)
@@ -177,11 +178,12 @@ func (h *Hub) Stream(ctx context.Context, q *Request, emit func(any) error) erro
 }
 
 // Prune deletes rooms that ended more than retain ago, closed boards likewise,
-// and seat-index entries that point at rooms no longer on disk.
-func (h *Hub) Prune(retain time.Duration) (removed int, err error) {
+// and seat-index entries that point at rooms no longer on disk. A room it
+// cannot read is never deleted: unreadable lists those, for a person to look at.
+func (h *Hub) Prune(retain time.Duration) (removed int, unreadable []string, err error) {
 	list, err := os.ReadDir(h.dir(""))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	cutoff := time.Now().Add(-retain)
 	for _, e := range list {
@@ -203,10 +205,14 @@ func (h *Hub) Prune(retain time.Duration) (removed int, err error) {
 				ended = st.ModTime()
 			}
 		case err != nil:
-			// A room this version cannot read, such as one from an older release. Nothing
-			// lives longer than MaxLifetime after its last write, so it has ended by then.
-			if st, serr := os.Stat(h.file(e.Name(), "room.json")); serr == nil {
-				ended = st.ModTime().Add(MaxLifetime)
+			// Only a room that is positively one of release 0.2's is removed unread, once the
+			// lifetime it recorded has passed. A damaged file, a failed read or a room from a
+			// newer release may be a live board: it stays.
+			data, rerr := os.ReadFile(h.file(e.Name(), "room.json"))
+			if format, expires, perr := formatOf(data); rerr == nil && perr == nil && format == 0 && roomID.MatchString(e.Name()) && !expires.IsZero() {
+				ended = expires
+			} else {
+				unreadable = append(unreadable, e.Name())
 			}
 		case !r.Closed.IsZero():
 			ended = r.Closed
@@ -238,5 +244,5 @@ func (h *Hub) Prune(retain time.Duration) (removed int, err error) {
 			h.unpin(a.Name())
 		}
 	}
-	return removed, nil
+	return removed, unreadable, nil
 }

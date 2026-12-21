@@ -70,17 +70,12 @@ func (h *Hub) open(actor string, q *Request) (*View, error) {
 			r.Round = &round{Seq: 1, Need: q.Peers, Of: []string{}, Sealed: map[string]string{}, Open: true}
 		}
 	}
-	if h.MaxRooms > 0 {
-		if list, err := os.ReadDir(h.dir("")); err == nil && len(list) >= h.MaxRooms {
-			return nil, fail(Limit, "this hub already holds its maximum of %d rooms and boards", h.MaxRooms)
-		}
-	}
-	if err := os.Mkdir(h.dir(r.ID), 0o700); err != nil {
+	if err := h.mkdir(r.ID); err != nil {
 		if !errors.Is(err, fs.ErrExist) {
 			return nil, err
 		}
 		// Opening again as the same seat is a retry; anything else is a name that is taken.
-		if prior, hd, perr := h.edit(r.ID, func(*room, *head) (bool, error) { return false, nil }); perr == nil && prior.Owner == actor {
+		if prior, hd, perr := h.edit(r.ID, func(*room, *head, *tx) (bool, error) { return false, nil }); perr == nil && prior.Owner == actor {
 			return h.view(prior, hd, actor)
 		}
 		if r.Board {
@@ -93,11 +88,10 @@ func (h *Hub) open(actor string, q *Request) (*View, error) {
 		return nil, err
 	}
 	defer unlock()
-	if err = h.save(r); err != nil {
-		return nil, err
-	}
 	var hd head
-	if err = h.append(r.ID, &hd, 0, &Event{From: name, Kind: "open", Text: r.Goal}); err != nil {
+	t := newTx(&hd)
+	t.add(&Event{From: name, Kind: "open", Text: r.Goal})
+	if err = h.commit(r, &hd, t.events); err != nil {
 		return nil, err
 	}
 	if err = syncDir(h.dir(r.ID)); err != nil {
@@ -110,12 +104,28 @@ func (h *Hub) open(actor string, q *Request) (*View, error) {
 	return h.view(r, hd, actor)
 }
 
-func (h *Hub) join(actor string, q *Request) (*View, bool, error) {
-	if err := checkSeat(q.Name, q.About, q.Via); err != nil {
-		return nil, false, err
+// mkdir creates a room's directory, within the hub's bound on how many it keeps.
+func (h *Hub) mkdir(id string) error {
+	if h.MaxRooms > 0 {
+		h.opening.Lock()
+		defer h.opening.Unlock()
+		if _, err := os.Stat(h.dir(id)); err == nil {
+			return fs.ErrExist
+		}
+		if list, err := os.ReadDir(h.dir("")); err == nil && len(list) >= h.MaxRooms {
+			return fail(Limit, "this hub already holds its maximum of %d rooms and boards", h.MaxRooms)
+		}
 	}
-	var resumed bool
-	r, hd, err := h.edit(q.Room, func(r *room, hd *head) (bool, error) {
+	return os.Mkdir(h.dir(id), 0o700)
+}
+
+// join takes a seat. retried reports a repeat of the join that created the seat,
+// whose answer was lost; resumed, a caller coming back to a seat it holds.
+func (h *Hub) join(actor string, q *Request) (v *View, resumed, retried bool, err error) {
+	if err := checkSeat(q.Name, q.About, q.Via); err != nil {
+		return nil, false, false, err
+	}
+	r, hd, err := h.edit(q.Room, func(r *room, hd *head, t *tx) (bool, error) {
 		if err := r.active(); err != nil {
 			return false, err
 		}
@@ -125,6 +135,16 @@ func (h *Hub) join(actor string, q *Request) (*View, bool, error) {
 			}
 			if m.Done && !r.Board {
 				return false, fail(Gone, "seat %s has finished in %s", m.Name, r.ID)
+			}
+			if cur := h.loadCursor(r.ID, m.Name); cur.find(q.Nonce) != nil {
+				retried = true
+				return false, nil
+			}
+			// A seat that exists belongs to whoever took it. A second agent handed the same name
+			// must not slip into it, change what it says about itself or read its unread posts.
+			if !q.Resume && !r.Board {
+				ref := r.ID + "/" + m.Name
+				return false, fail(Conflict, "seat %s already exists. If it is yours you are already joined: continue with --seat %s. Otherwise choose another name", ref, ref)
 			}
 			resumed = true
 			changed := m.Done || (q.About != "" && q.About != m.About)
@@ -152,19 +172,19 @@ func (h *Hub) join(actor string, q *Request) (*View, bool, error) {
 		}
 		if r.Board && hd.Seq > boardCatchUp {
 			// A board can be long: a new seat starts with its recent posts, and history has the rest.
-			at := pos{Seq: hd.Seq - boardCatchUp}
-			_ = h.saveCursor(r.ID, q.Name, cursor{Seen: at, Prev: at})
+			_ = h.saveCursor(r.ID, q.Name, cursor{Seen: pos{Seq: hd.Seq - boardCatchUp}})
 		}
-		return true, h.append(r.ID, hd, r.keep(), &Event{From: q.Name, Kind: "join", Text: q.About})
+		t.add(&Event{From: q.Name, Kind: "join", Text: q.About})
+		return true, nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if err = h.markSeat(actor, q.Room); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	v, err := h.view(r, hd, actor)
-	return v, resumed, err
+	v, err = h.view(r, hd, actor)
+	return v, resumed, retried, err
 }
 
 // keep is the journal bound to pass to append: boards rotate, rooms end at their budget.
@@ -225,14 +245,14 @@ func (h *Hub) post(actor string, q *Request) (*Event, error) {
 			return nil, err
 		}
 	}
-	if len(q.Key) > 128 || strings.ContainsAny(q.Key, "\r\n\x00") {
-		return nil, fail(Invalid, "a retry key is at most 128 bytes on one line")
+	if err := checkKey(q.Key); err != nil {
+		return nil, err
 	}
 	if q.Private && len(q.To) == 0 {
 		return nil, fail(Invalid, "a private post needs --to")
 	}
 	var sent Event
-	_, _, err := h.edit(q.Room, func(r *room, hd *head) (bool, error) {
+	_, _, err := h.edit(q.Room, func(r *room, hd *head, t *tx) (bool, error) {
 		m := r.member(actor)
 		if m == nil {
 			return false, fail(Denied, "no seat in %s for this caller; join with: aside join %s NAME", r.ID, r.ID)
@@ -254,10 +274,7 @@ func (h *Hub) post(actor string, q *Request) (*Event, error) {
 						return false, fail(Conflict, "retry key %q was already used for a different post", q.Key)
 					}
 					sent = e.Event
-					// The original may have crashed after its append and before it saved the seat as done.
-					finish := kind == "done" && !m.Done
-					m.Done = m.Done || finish
-					return finish, nil
+					return false, nil
 				}
 			}
 		}
@@ -270,38 +287,36 @@ func (h *Hub) post(actor string, q *Request) (*Event, error) {
 		if q.ReplyTo < 0 || q.ReplyTo > hd.Seq {
 			return false, fail(Invalid, "--reply-to %d: the last post is #%d", q.ReplyTo, hd.Seq)
 		}
-		save := false
+		save, reserved := false, 0
 		if rd := r.Round; rd != nil && rd.Open {
 			if q.Private {
 				return false, fail(Denied, "private posts wait until the sealed round is revealed")
 			}
 			if slices.Contains(rd.Of, m.Name) {
 				if kind != "done" || q.Text != "" {
-					return false, fail(Denied, "your answer is sealed until every peer has one: record it with aside submit, then aside next")
+					return false, fail(Denied, "the round is sealed until every answer is in: record yours with aside submit, then wait with aside next")
 				}
-				// Leaving without an answer takes the seat out of the round so the others are not held.
-				rd.Of = slices.DeleteFunc(rd.Of, func(n string) bool { return n == m.Name })
-				rd.Need--
-				delete(rd.Sealed, m.Name)
+				if _, answered := rd.Sealed[m.Name]; !answered {
+					// Leaving without an answer takes the seat out of the round so the others are not held.
+					// An answer already recorded stays in the round and is published with the rest.
+					rd.Of = slices.DeleteFunc(rd.Of, func(n string) bool { return n == m.Name })
+					rd.Need--
+				}
 			}
+			reserved = rd.Need // the answers still to be published have their place in the budget
 		}
 		if kind == "done" {
 			m.Done, save = true, true
-		} else if !r.Board && hd.Posts >= r.Limit {
+		} else if !r.Board && hd.Posts+reserved >= r.Limit {
+			if reserved > 0 {
+				return false, fail(Limit, "%s has %d of its %d posts left, and they are kept for the sealed answers", r.ID, r.Limit-hd.Posts, r.Limit)
+			}
 			return false, fail(Limit, "%s has used its %d posts; record a conclusion with aside done", r.ID, r.Limit)
 		}
 		sent = Event{From: m.Name, Kind: kind, Text: q.Text, Key: q.Key, ReplyTo: q.ReplyTo, To: to, Private: q.Private}
-		events := []*Event{&sent}
-		answers, revealed, err := h.reveal(r, false)
-		if err != nil {
-			return false, err
-		}
-		for i := range answers {
-			events = append(events, &answers[i])
-		}
-		if err := h.append(r.ID, hd, r.keep(), events...); err != nil {
-			return false, err
-		}
+		t.add(&sent)
+		answers, revealed := r.reveal(false)
+		t.add(answers...)
 		h.touch(r.ID, m.Name)
 		return save || revealed, nil
 	})
@@ -312,7 +327,7 @@ func (h *Hub) post(actor string, q *Request) (*Event, error) {
 }
 
 func (h *Hub) close(actor, id string) (*View, error) {
-	r, hd, err := h.edit(id, func(r *room, hd *head) (bool, error) {
+	r, hd, err := h.edit(id, func(r *room, hd *head, t *tx) (bool, error) {
 		m := r.member(actor)
 		if m == nil || actor != r.Owner {
 			return false, fail(Denied, "only the seat that opened %s can close it", r.ID)
@@ -321,7 +336,8 @@ func (h *Hub) close(actor, id string) (*View, error) {
 			return false, nil
 		}
 		r.Closed = time.Now().UTC()
-		return true, h.append(r.ID, hd, r.keep(), &Event{From: m.Name, Kind: "close"})
+		t.add(&Event{From: m.Name, Kind: "close"})
+		return true, nil
 	})
 	if err != nil {
 		return nil, err
@@ -338,7 +354,7 @@ type readOpts struct {
 // read returns the unread posts for a seat and moves its cursor past them.
 // When final is false, posts that should not wake the seat stay unread.
 func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, error) {
-	r, err := h.load(id)
+	r, err := h.settled(id)
 	if err != nil {
 		return Batch{}, nil, err
 	}
@@ -349,17 +365,47 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 	// One read per seat at a time: a background wait and a foreground say must not both deliver a post.
 	defer h.seatLock(id, m.Name)()
 	cur := h.loadCursor(id, m.Name)
-	start := cur.Seen
-	redo := o.again || (o.nonce != "" && o.nonce == cur.Nonce)
-	if redo {
-		start = cur.Prev
+	b := Batch{Room: id, Seat: m.Name, Status: "waiting", Events: []Event{}, Through: cur.Seen.Seq}
+	if r.phase() == "blind" {
+		b.Phase, b.Pending = "blind", r.pending()
 	}
+	status := r.status(time.Now())
+	var again *mark
+	if o.again && len(cur.Last) > 0 {
+		again = &cur.Last[0]
+	} else if !o.again {
+		again = cur.find(o.nonce)
+	}
+	if again != nil {
+		// The batch a lost answer carried: the same posts, with the cursor left where it is.
+		entries, err := h.readLog(id, again.From)
+		if err != nil {
+			return Batch{}, nil, err
+		}
+		for i := range entries {
+			e := &entries[i]
+			if e.From == m.Name || !delivered(e.Kind) || !visible(&e.Event, m.Name) {
+				continue
+			}
+			if e.Seq <= again.To.Seq {
+				b.Events = append(b.Events, e.Event)
+			} else {
+				b.More++
+			}
+		}
+		if status != "open" {
+			b.Status = status
+		} else if len(b.Events) > 0 {
+			b.Status = "messages"
+		}
+		return b, r, nil
+	}
+	start := cur.Seen
 	entries, err := h.readLog(id, start)
 	if err != nil {
 		return Batch{}, nil, err
 	}
-	b := Batch{Room: id, Seat: m.Name, Status: "waiting", Events: []Event{}, Through: cur.Seen.Seq}
-	through, size, wake, full := start, 0, false, false
+	through, size, wake, full, revealed := start, 0, false, false, false
 	for i := range entries {
 		e := &entries[i]
 		if e.From != m.Name && delivered(e.Kind) && visible(&e.Event, m.Name) {
@@ -376,33 +422,53 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 			if (!o.hold || e.Kind == "say" || e.Kind == "round" || e.Kind == "answer") && (!o.direct || named(&e.Event, m.Name)) {
 				wake = true
 			}
+		} else if e.From == m.Name && e.Kind == "answer" && !full {
+			// A seat is not sent its own answer, but its publication is news: the round
+			// is over, even when no other answer came with it.
+			revealed = true
 		}
 		if !full {
 			through = e.end
 		}
 	}
-	switch status := r.status(time.Now()); {
+	switch {
 	case status != "open":
 		b.Status = status
-	case len(b.Events) == 0:
-	case wake || final:
+	case len(b.Events) == 0 && !revealed:
+	case wake || final || revealed:
 		b.Status = "messages"
 	default:
 		// Peers' conclusions, or posts for other seats: leave them unread until something wakes this seat.
 		b.Events, b.More = b.Events[:0], 0
 		return b, r, nil
 	}
-	next := cursor{Seen: through, Prev: cur.Prev, Nonce: cur.Nonce}
-	if len(b.Events) > 0 || o.mark {
-		next.Prev, next.Nonce = start, o.nonce
+	b.Revealed = revealed
+	moved := through != cur.Seen
+	cur.Seen = through
+	if len(b.Events) > 0 || o.mark || revealed {
+		cur.remember(mark{Nonce: o.nonce, From: start, To: through})
+		moved = true
 	}
-	if next != cur {
-		if err = h.saveCursor(id, m.Name, next); err != nil {
+	if moved {
+		if err = h.saveCursor(id, m.Name, cur); err != nil {
 			return b, r, err
 		}
 	}
 	b.Through = through.Seq
 	return b, r, nil
+}
+
+// pending lists the seats an open sealed round still waits for.
+func (r *room) pending() []string {
+	var out []string
+	if rd := r.Round; rd != nil && rd.Open {
+		for _, n := range rd.Of {
+			if _, ok := rd.Sealed[n]; !ok {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // next reads a seat's inbox, waiting up to wait for something to read.
@@ -462,7 +528,7 @@ func (h *Hub) next(ctx context.Context, actor, id string, wait time.Duration, o 
 
 // history returns a visible slice of the transcript without moving any cursor.
 func (h *Hub) history(actor string, q *Request) ([]Event, int, error) {
-	r, err := h.load(q.Room)
+	r, err := h.settled(q.Room)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -526,7 +592,7 @@ func (h *Hub) watch(ctx context.Context, actor, id string, after int, emit func(
 	}
 	at := pos{Seq: after}
 	for {
-		r, err := h.load(id)
+		r, err := h.settled(id)
 		if err != nil {
 			return err
 		}
@@ -565,11 +631,7 @@ func (h *Hub) view(r *room, hd head, actor string) (*View, error) {
 		Posts: hd.Posts, Limit: r.Limit, LastSeq: hd.Seq, Expires: r.Expires, Members: make([]Member, 0, len(r.Members))}
 	if rd := r.Round; rd != nil && rd.Open {
 		v.OpenSeats = max(0, rd.Need-len(rd.Of))
-		for _, n := range rd.Of {
-			if _, ok := rd.Sealed[n]; !ok {
-				v.Pending = append(v.Pending, n)
-			}
-		}
+		v.Pending = r.pending()
 	}
 	for _, m := range r.Members {
 		cur := h.loadCursor(r.ID, m.Name)
@@ -598,7 +660,7 @@ func (h *Hub) view(r *room, hd head, actor string) (*View, error) {
 }
 
 func (h *Hub) status(actor, id string) (*View, error) {
-	r, hd, err := h.edit(id, func(*room, *head) (bool, error) { return false, nil })
+	r, hd, err := h.edit(id, func(*room, *head, *tx) (bool, error) { return false, nil })
 	if err != nil {
 		return nil, err
 	}
@@ -616,12 +678,12 @@ func (h *Hub) boards() ([]View, error) {
 		if !ValidBoard(e.Name()) {
 			continue
 		}
-		r, hd, err := h.edit(e.Name(), func(*room, *head) (bool, error) { return false, nil })
+		r, hd, err := h.edit(e.Name(), func(*room, *head, *tx) (bool, error) { return false, nil })
 		if err != nil {
 			continue // a board still being created or removed
 		}
 		out = append(out, View{Room: r.ID, Board: true, Goal: r.Goal, Status: r.status(time.Now()), Limit: r.Limit, LastSeq: hd.Seq,
-			Members: make([]Member, len(r.Members))})
+			Members: []Member{}, Seats: len(r.Members)})
 	}
 	return out, nil
 }

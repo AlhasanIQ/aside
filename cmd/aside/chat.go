@@ -46,17 +46,26 @@ func chatTerminal(plain io.Writer) (io.Writer, func() (string, error), func(), e
 }
 
 func runChat(ctx context.Context, a *app, args []string) error {
-	if a.f.json || len(args) > 1 || (a.f.room != "" && len(args) > 0) {
+	if a.f.json || len(args) > 1 || (a.f.room != "" && !a.f.roomEnv && len(args) > 0) {
 		return usagef("usage: aside chat [--as NAME] [ROOM]; for a structured stream use aside watch --json")
 	}
 	ref := seatRef{room: a.f.room, name: a.f.as}
 	if len(args) == 1 {
+		// A room written on the command line is where this chat goes, whatever the environment says.
+		if !hub.ValidRoom(args[0]) {
+			return usagef("invalid room %q: a room is r- and 12 hex digits, a board is its name", args[0])
+		}
 		ref.room = args[0]
 	}
 	if a.f.seat != "" {
-		var err error
-		if ref, err = parseSeat(a.f.seat); err != nil {
+		seat, err := parseSeat(a.f.seat)
+		switch {
+		case err != nil:
 			return err
+		case len(args) == 0 || seat.room == args[0]:
+			ref = seat
+		case !a.f.seatEnv:
+			return usagef("--seat %s is not a seat in %s", seat, args[0])
 		}
 	}
 	if ref.room == "" || ref.name == "" {

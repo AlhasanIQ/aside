@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,6 +26,9 @@ func hubToken(path string) (token string, created bool, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		token = rand.Text() + rand.Text()
+		if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return "", false, err
+		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return "", false, err
@@ -110,10 +114,14 @@ func runServe(ctx context.Context, a *app, args []string) error {
 	if a.f.retain > 0 {
 		go func() {
 			for {
-				if n, err := h.Prune(a.f.retain); err != nil {
+				n, unreadable, err := h.Prune(a.f.retain)
+				if err != nil {
 					log.Warn("prune failed", "err", err)
 				} else if n > 0 {
 					log.Info("pruned ended rooms", "removed", n)
+				}
+				if len(unreadable) > 0 {
+					log.Warn("rooms that could not be read were left in place", "rooms", unreadable)
 				}
 				select {
 				case <-ctx.Done():
@@ -170,12 +178,19 @@ func runConnect(ctx context.Context, a *app, args []string) error {
 		}
 		cfg.Token = strings.TrimSpace(string(data))
 	}
-	r := &remote{cfg: cfg, http: &http.Client{}}
+	r := &remote{cfg: cfg, home: a.id.home, http: &http.Client{}}
 	res, err := r.do(ctx, &hub.Request{Op: "ping"})
 	if err != nil {
 		return err
 	}
+	if res.Hub == "" {
+		return fmt.Errorf("%s did not say which hub it is; is that an Aside hub of this version?", addr)
+	}
 	if _, err = a.id.secret(); err != nil {
+		return err
+	}
+	// Connecting again learns the hub's identity afresh, in case a new hub took over the address.
+	if err = rememberHub(a.id.home, addr, res.Hub); err != nil {
 		return err
 	}
 	if err = saveConfig(a.id.home, cfg); err != nil {

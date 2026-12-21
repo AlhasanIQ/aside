@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,11 +30,28 @@ type Server struct {
 	Hub        *Hub
 	Token      string        // shared hub token; empty admits every caller
 	Slice      time.Duration // longest single long-poll; default 50s
-	MaxWaiters int64         // concurrent blocked requests; default 4096
+	MaxWaiters int64         // blocked requests and the participants they follow; default 4096
 	Log        *slog.Logger
+
+	held atomic.Int64 // waiting slots in use
 }
 
-const maxBody = 64 << 10
+const (
+	maxBody = 64 << 10
+	// writeWindow is how long a client may take to accept one write before its request is dropped.
+	writeWindow = 30 * time.Second
+)
+
+// admit reserves n waiting slots, or reports that the hub is full. Each blocked
+// request holds a connection, a goroutine and a file watch, and each participant
+// a listener follows holds one more open file.
+func (s *Server) admit(n int64) (release func(), ok bool) {
+	if s.held.Add(n) > s.MaxWaiters {
+		s.held.Add(-n)
+		return nil, false
+	}
+	return func() { s.held.Add(-n) }, true
+}
 
 // Handler returns the server's routes.
 func (s *Server) Handler() http.Handler {
@@ -123,15 +141,19 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request) {
 	}
 	began := time.Now()
 	if wait := time.Duration(q.WaitMS) * time.Millisecond; wait > 0 {
-		if s.Hub.Stats.waiters.Load() >= s.MaxWaiters {
+		release, ok := s.admit(1 + int64(len(q.Actors)))
+		if !ok {
 			writeError(w, http.StatusServiceUnavailable, fail(Unavailable, "the hub has too many waiting requests; try again"))
 			return
 		}
+		defer release()
 		if wait > s.Slice {
 			q.WaitMS, q.sliced = s.Slice.Milliseconds(), true
 		}
 	}
 	res, err := s.Hub.Do(r.Context(), q)
+	// A long-poll may have outlived any earlier deadline; give the answer its own.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeWindow))
 	if err != nil {
 		status := statusOf(err)
 		if status >= 500 && status != http.StatusServiceUnavailable {
@@ -150,10 +172,12 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.Hub.Stats.waiters.Load() >= s.MaxWaiters {
+	release, ok := s.admit(1 + int64(len(q.Actors)))
+	if !ok {
 		writeError(w, http.StatusServiceUnavailable, fail(Unavailable, "the hub has too many waiting requests; try again"))
 		return
 	}
+	defer release()
 	rc := http.NewResponseController(w)
 	var mu sync.Mutex
 	started, finished := false, false
@@ -167,6 +191,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			started = true
 		}
+		// A client that stops reading must not hold the stream, and its slot, for ever.
+		_ = rc.SetWriteDeadline(time.Now().Add(writeWindow))
 		if v == nil {
 			if _, err := w.Write([]byte("\n")); err != nil {
 				return err
@@ -198,6 +224,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
 	finished = true
+	_ = rc.SetWriteDeadline(time.Now().Add(writeWindow))
 	var e *Error
 	switch {
 	case err == nil:

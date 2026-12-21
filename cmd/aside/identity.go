@@ -23,7 +23,8 @@ import (
 // A seat is a room and a name, written ROOM/NAME. Its credential is an HMAC of
 // that text under this installation's key, so the same seat works from any
 // shell on this machine with no state to carry, and a caller on another
-// machine cannot produce it.
+// machine cannot produce it. On a remote hub the hub's identity is part of the
+// text, so the credentials one hub sees are of no use on another.
 //
 // Some harnesses give every shell call a session id. Aside uses one only to
 // remember which seat the session took, so --seat can be left out. Nothing
@@ -52,9 +53,29 @@ type ident struct {
 	home        string // client state directory
 	participant string // ASIDE_PARTICIPANT: one identity across rooms, whatever session runs the call
 	source      string // what identifies the session: a variable name, "terminal" or ""
-	session     string // directory name for this session's remembered seats; "" when nothing identifies it
+	session     string // what identifies this session, for its remembered seats; "" when nothing does
 	via         string // harness label shown to other seats
 	key         []byte
+
+	// scope names the hub in use: empty for the local one. It is asked for at most once.
+	scope  func() (string, error)
+	scoped *string
+}
+
+// hubScope is the hub this process talks to, as mixed into credentials and remembered seats.
+func (id *ident) hubScope() (string, error) {
+	if id.scoped != nil || id.scope == nil {
+		if id.scoped == nil {
+			return "", nil
+		}
+		return *id.scoped, nil
+	}
+	s, err := id.scope()
+	if err != nil {
+		return "", err
+	}
+	id.scoped = &s
+	return s, nil
 }
 
 type seatRef struct{ room, name string }
@@ -112,10 +133,7 @@ func loadIdent() (*ident, error) {
 		name, _, _ := strings.Cut(os.Getenv("AI_AGENT"), "_")
 		id.via = label(name)
 	}
-	if session != "" {
-		sum := sha256.Sum256([]byte(session))
-		id.session = hex.EncodeToString(sum[:16])
-	}
+	id.session = session
 	return id, nil
 }
 
@@ -185,7 +203,14 @@ func (id *ident) mac(text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	scope, err := id.hubScope()
+	if err != nil {
+		return "", err
+	}
 	m := hmac.New(sha256.New, key)
+	if scope != "" {
+		m.Write([]byte(scope + "\n"))
+	}
 	m.Write([]byte(text))
 	return hex.EncodeToString(m.Sum(nil)), nil
 }
@@ -198,32 +223,45 @@ func (id *ident) actor(room, name string) (string, error) {
 	return id.mac("seat:" + room + "/" + strings.ToLower(name))
 }
 
-func (id *ident) sessionDir() string { return filepath.Join(id.home, "sessions", id.session) }
+// sessionDir is where this session's seats on the hub in use are remembered.
+func (id *ident) sessionDir() (string, bool) {
+	if id.session == "" {
+		return "", false
+	}
+	scope, err := id.hubScope()
+	if err != nil {
+		return "", false
+	}
+	text := id.session
+	if scope != "" {
+		text += "\n" + scope
+	}
+	sum := sha256.Sum256([]byte(text))
+	return filepath.Join(id.home, "sessions", hex.EncodeToString(sum[:16])), true
+}
 
 // remember records that this session took a seat. It reports whether later calls can omit --seat.
 func (id *ident) remember(s seatRef) bool {
-	if id.session == "" {
-		return false
-	}
-	dir := id.sessionDir()
-	if os.MkdirAll(dir, 0o700) != nil {
+	dir, ok := id.sessionDir()
+	if !ok || os.MkdirAll(dir, 0o700) != nil {
 		return false
 	}
 	return os.WriteFile(filepath.Join(dir, s.room+"="+s.name), nil, 0o600) == nil
 }
 
 func (id *ident) forget(s seatRef) {
-	if id.session != "" {
-		os.Remove(filepath.Join(id.sessionDir(), s.room+"="+s.name))
+	if dir, ok := id.sessionDir(); ok {
+		os.Remove(filepath.Join(dir, s.room+"="+s.name))
 	}
 }
 
 // held lists the seats this session took, oldest first.
 func (id *ident) held() []seatRef {
-	if id.session == "" {
+	dir, ok := id.sessionDir()
+	if !ok {
 		return nil
 	}
-	list, err := os.ReadDir(id.sessionDir())
+	list, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}

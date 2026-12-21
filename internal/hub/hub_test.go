@@ -62,7 +62,7 @@ func pair(t *testing.T, limit int) (*Hub, string) {
 
 func expireSoon(t *testing.T, h *Hub, id string) {
 	t.Helper()
-	if _, _, err := h.edit(id, func(r *room, _ *head) (bool, error) {
+	if _, _, err := h.edit(id, func(r *room, _ *head, _ *tx) (bool, error) {
 		r.Expires = time.Now().Add(60 * time.Millisecond)
 		return true, nil
 	}); err != nil {
@@ -188,7 +188,7 @@ func TestMembershipBudgetAndFinish(t *testing.T) {
 func TestRejoinKeepsUnreadForTheSeat(t *testing.T) {
 	h, room := pair(t, 10)
 	say(t, h, room, "host", "while you were away")
-	res := do(t, h, Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer"})
+	res := do(t, h, Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer", Resume: true})
 	if !res.Resumed || res.Inbox != nil {
 		t.Fatalf("a repeated join must not read for the seat: %+v", res)
 	}
@@ -211,13 +211,21 @@ func TestReadAgainAndNonce(t *testing.T) {
 	if b := do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "n2"}).Inbox; len(b.Events) != 0 || b.Status != "timeout" {
 		t.Fatalf("a new read repeated a batch: %+v", b)
 	}
-	// Output cut off by the harness: --again repeats the last batch, plus anything newer.
+	// Output cut off by the harness: --again repeats that batch and nothing else, and
+	// what arrived since is still unread.
 	say(t, h, room, "host", "two")
-	if b := do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Again: true}).Inbox; texts(b.Events) != "one|two" {
+	if b := do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Again: true}).Inbox; texts(b.Events) != "one" || b.More != 1 || b.Status != "messages" {
 		t.Fatalf("again: %+v", b)
 	}
-	if b := read(t, h, room, "peer"); len(b.Events) != 0 {
+	if b := do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "n3"}).Inbox; texts(b.Events) != "two" {
 		t.Fatalf("read after again: %+v", b)
+	}
+	// A retry that arrives after another read of the seat still gets its own batch.
+	if b := do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "n1"}).Inbox; texts(b.Events) != "one" {
+		t.Fatalf("an older retried read lost its batch: %+v", b)
+	}
+	if b := do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Again: true}).Inbox; texts(b.Events) != "two" {
+		t.Fatalf("again after two reads: %+v", b)
 	}
 }
 
@@ -395,10 +403,10 @@ func TestPruneRemovesEndedRooms(t *testing.T) {
 	h, room := pair(t, 10)
 	live := do(t, h, Request{Op: "open", Actor: who("host"), Text: "still going"}).Room.Room
 	do(t, h, Request{Op: "close", Actor: who("host"), Room: room})
-	if n, err := h.Prune(time.Hour); err != nil || n != 0 {
+	if n, _, err := h.Prune(time.Hour); err != nil || n != 0 {
 		t.Fatalf("pruned a room inside its retention: %d %v", n, err)
 	}
-	if n, err := h.Prune(0); err != nil || n != 1 {
+	if n, _, err := h.Prune(0); err != nil || n != 1 {
 		t.Fatalf("prune: %d %v", n, err)
 	}
 	refuse(t, h, NotFound, Request{Op: "status", Room: room})

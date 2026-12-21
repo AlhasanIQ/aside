@@ -8,13 +8,17 @@
 package hub
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -140,6 +144,7 @@ type View struct {
 	OpenSeats int       `json:"open_seats,omitempty"` // sealed-round seats nobody has joined yet
 	Seat      string    `json:"seat,omitempty"`       // the caller's seat
 	Members   []Member  `json:"members"`
+	Seats     int       `json:"seats,omitempty"` // boards listing: how many seats, in place of the members
 	Posts     int       `json:"posts"`
 	Limit     int       `json:"limit"`
 	LastSeq   int       `json:"last_seq"`
@@ -154,6 +159,12 @@ type Batch struct {
 	Events  []Event `json:"events"`
 	More    int     `json:"more,omitempty"` // unread posts that did not fit this batch
 	Through int     `json:"through"`        // the seat's cursor after this read
+	// Phase is "blind" while a sealed round is open, with the seats it waits for in Pending.
+	Phase   string   `json:"phase,omitempty"`
+	Pending []string `json:"pending,omitempty"`
+	// Revealed marks a read that passed the publication of this seat's own sealed answer:
+	// its round is over, whether or not another answer came with it.
+	Revealed bool `json:"revealed,omitempty"`
 }
 
 // Seat is one participant's place in one room, read without moving its cursor.
@@ -186,9 +197,10 @@ type Request struct {
 	About    string   `json:"about,omitempty"`
 	Via      string   `json:"via,omitempty"`
 	Observer bool     `json:"observer,omitempty"` // join: take a seat that does not answer an open sealed round
+	Resume   bool     `json:"resume,omitempty"`   // join: the caller already holds this seat and is coming back to it
 	Kind     string   `json:"kind,omitempty"`
 	Text     string   `json:"text,omitempty"`
-	Key      string   `json:"key,omitempty"`
+	Key      string   `json:"key,omitempty"` // post, round, submit, reveal: repeating a request with its key applies it once
 	To       []string `json:"to,omitempty"`
 	Private  bool     `json:"private,omitempty"`
 	ReplyTo  int      `json:"reply_to,omitempty"`
@@ -216,6 +228,7 @@ type Request struct {
 // Response is the result of one operation.
 type Response struct {
 	Version string  `json:"version,omitempty"`
+	Hub     string  `json:"hub,omitempty"` // ping: this hub's identity, which scopes the credentials used on it
 	Room    *View   `json:"room,omitempty"`
 	Rooms   []View  `json:"rooms,omitempty"`
 	Sent    *Event  `json:"sent,omitempty"`
@@ -236,6 +249,9 @@ type Hub struct {
 
 	// MaxRooms bounds the rooms and boards kept on disk; zero means no bound.
 	MaxRooms int
+	opening  sync.Mutex // serialises the count against MaxRooms with the creation it allows
+
+	cut func() bool // tests: stop a commit after the room is saved and before its events are appended
 }
 
 // Open prepares a private state directory and returns its hub.
@@ -262,6 +278,45 @@ func (h *Hub) Close() error { return h.notify.close() }
 
 // Root is the state directory.
 func (h *Hub) Root() string { return h.root }
+
+// ID is this hub's identity, created on first use. Clients mix it into their
+// seat credentials, so a credential presented to one hub is worthless on another.
+func (h *Hub) ID() (string, error) {
+	path := filepath.Join(h.root, "id")
+	for range 2 {
+		if data, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(data))) >= 16 {
+			return strings.TrimSpace(string(data)), nil
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		// Publish a complete identity or none: write a private file, then link it into place.
+		f, err := os.CreateTemp(h.root, ".id-")
+		if err != nil {
+			return "", err
+		}
+		_, err = f.WriteString(rand.Text() + "\n")
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			if err = os.Link(f.Name(), path); errors.Is(err, fs.ErrExist) {
+				err = nil
+			}
+		}
+		os.Remove(f.Name())
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("cannot create the hub identity in %s", h.root)
+}
+
+func checkKey(key string) error {
+	if len(key) > 128 || strings.ContainsAny(key, "\r\n\x00") {
+		return fail(Invalid, "a retry key is at most 128 bytes on one line")
+	}
+	return nil
+}
 
 // actorID is the stored form of a credential, so a copy of the state directory holds no credentials.
 func actorID(secret string) string {

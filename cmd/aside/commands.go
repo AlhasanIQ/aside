@@ -35,7 +35,14 @@ func (a *app) seat(ctx context.Context) (seatRef, string, error) {
 			return ref, "", usagef("--room %s and --seat %s name different rooms", a.f.room, ref)
 		}
 		actor, err := a.id.actor(ref.room, ref.name)
-		return ref, actor, err
+		if err != nil || a.id.participant == "" {
+			return ref, actor, err
+		}
+		// A participant has one seat in a room whatever name is written: refuse a name that is not it.
+		if res, serr := a.c.do(ctx, &hub.Request{Op: "status", Room: ref.room, Actor: actor}); serr == nil && res.Room.Seat != "" && !strings.EqualFold(res.Room.Seat, ref.name) {
+			return ref, "", usagef("participant %s sits in %s as %s, not %s", a.id.participant, ref.room, res.Room.Seat, ref.name)
+		}
+		return ref, actor, nil
 	}
 	if a.f.room != "" && !hub.ValidRoom(a.f.room) {
 		return seatRef{}, "", usagef("invalid room %q", a.f.room)
@@ -140,8 +147,13 @@ func runOpen(ctx context.Context, a *app, args []string) error {
 	if goal == "" {
 		return usagef("aside %s needs the goal or question as text; see aside help %s", a.cmd, a.cmd)
 	}
-	if a.cmd == "open" && a.f.peers != 0 {
+	if a.cmd == "open" {
 		a.f.peers = 0
+	} else if a.f.peers < 2 {
+		return usagef("--peers is at least 2: a sealed round needs two seats to answer")
+	}
+	if !hub.ValidName(a.f.as) {
+		return usagef("--as needs a seat name of 1-32 letters, digits, underscores or hyphens; got %q", a.f.as)
 	}
 	q := &hub.Request{Op: "open", Text: goal, Name: a.f.as, About: a.f.about, Via: a.id.via, Limit: a.f.limit,
 		TTLMS: a.f.ttl.Milliseconds(), Board: a.f.board, Peers: a.f.peers}
@@ -162,6 +174,7 @@ func runOpen(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
+	ref.name = res.Room.Seat
 	remembered := a.id.remember(ref)
 	if a.f.json {
 		return a.json(joined{View: res.Room, SeatRef: ref.String(), Unread: []hub.Event{}})
@@ -210,17 +223,15 @@ func runJoin(ctx context.Context, a *app, args []string) error {
 	for _, s := range a.id.held() {
 		known = known || (s.room == ref.room && strings.EqualFold(s.name, ref.name))
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "join", Room: ref.room, Name: ref.name, About: a.f.about, Via: a.id.via, Actor: actor, Observer: a.f.observer})
+	// A session that took the seat, a participant and a board seat come back to it. Anyone else
+	// asking for a seat that exists may be a second agent given the same name, and is refused.
+	res, err := a.c.do(ctx, &hub.Request{Op: "join", Room: ref.room, Name: ref.name, About: a.f.about, Via: a.id.via, Actor: actor,
+		Observer: a.f.observer, Resume: known})
 	if err != nil {
 		return err
 	}
 	inbox := res.Inbox
 	if res.Resumed {
-		// The seat already existed on this machine. A session that took it, a participant and a
-		// board seat come back to it; anyone else may be a second agent given the same name.
-		if !known && !res.Room.Board {
-			return &hub.Error{Code: hub.Conflict, Msg: fmt.Sprintf("seat %s already exists. If it is yours you are already joined: continue with --seat %s. Otherwise choose another name", ref, ref)}
-		}
 		r, err := a.c.do(ctx, &hub.Request{Op: "read", Room: ref.room, Actor: actor})
 		if err != nil {
 			return err
@@ -429,7 +440,7 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 		fmt.Fprintln(a.out, "Answer recorded. Every answer is in: read them with aside next.")
 		return nil
 	}
-	fmt.Fprintln(a.out, "Answer recorded and sealed. aside next returns when every answer is in.")
+	fmt.Fprintln(a.out, "Answer recorded and sealed. Wait for the others with aside next. If it returns while its last line still says the round is sealed, run it again.")
 	return nil
 }
 
@@ -577,7 +588,7 @@ func runBoards(ctx context.Context, a *app, args []string) error {
 		return a.json(map[string]any{"boards": res.Rooms})
 	}
 	for _, v := range res.Rooms {
-		fmt.Fprintf(a.out, "%s · %s · %d seats · last #%d · %s\n", v.Room, v.Status, len(v.Members), v.LastSeq, oneLine(v.Goal, 80))
+		fmt.Fprintf(a.out, "%s · %s · %d seats · last #%d · %s\n", v.Room, v.Status, v.Seats, v.LastSeq, oneLine(v.Goal, 80))
 	}
 	if len(res.Rooms) == 0 {
 		fmt.Fprintln(a.out, "no boards: create one with aside open --board NAME \"purpose\"")
@@ -645,15 +656,21 @@ func runPrune(_ context.Context, a *app, args []string) error {
 		return err
 	}
 	defer h.Close()
-	n, err := h.Prune(a.f.older)
+	n, unreadable, err := h.Prune(a.f.older)
 	if err != nil {
 		return err
 	}
 	pruneSessions(a.id.home, a.f.older)
+	if unreadable == nil {
+		unreadable = []string{}
+	}
 	if a.f.json {
-		return a.json(map[string]int{"removed": n})
+		return a.json(map[string]any{"removed": n, "unreadable": unreadable})
 	}
 	fmt.Fprintf(a.out, "Removed %d ended rooms from %s.\n", n, a.id.home)
+	if len(unreadable) > 0 {
+		fmt.Fprintf(a.out, "Left %d in place because they could not be read: %s\n", len(unreadable), strings.Join(unreadable, ", "))
+	}
 	return nil
 }
 

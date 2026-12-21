@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -408,5 +409,195 @@ func TestAnEndedRoomStillSaysWhatIsUnread(t *testing.T) {
 	a.batch(&hub.Batch{Room: "r-0123456789ab", Seat: "host", Status: "closed", More: 6, Events: []hub.Event{}})
 	if got := out.String(); got != "-- closed: r-0123456789ab has ended; 6 more unread: run aside next\n" {
 		t.Fatalf("%q", got)
+	}
+}
+
+// typing runs fn with text as standard input.
+func typing(t *testing.T, text string, fn func()) {
+	t.Helper()
+	stdin := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.WriteString(text)
+	w.Close()
+	os.Stdin = r
+	defer func() { os.Stdin = stdin; r.Close() }()
+	fn()
+}
+
+// A room written on the command line is where a chat goes, whatever the environment selects.
+func TestChatGoesToTheRoomItWasGiven(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_SESSION", "s")
+	must(t, "open", "--board", "alpha", "first board")
+	must(t, "open", "--board", "beta", "second board")
+	t.Setenv("ASIDE_SEAT", "alpha/host")
+	typing(t, "for beta\n", func() { must(t, "chat", "beta") })
+	if out := must(t, "history", "--room", "beta"); !strings.Contains(out, "host: for beta") {
+		t.Fatalf("the message did not reach beta:\n%s", out)
+	}
+	if out := must(t, "history", "--room", "alpha"); strings.Contains(out, "for beta") {
+		t.Fatalf("the message went to the room in ASIDE_SEAT:\n%s", out)
+	}
+	t.Setenv("ASIDE_ROOM", "alpha")
+	t.Setenv("ASIDE_SEAT", "")
+	typing(t, "also for beta\n", func() { must(t, "chat", "beta") })
+	if out := must(t, "history", "--room", "beta"); !strings.Contains(out, "host: also for beta") {
+		t.Fatalf("ASIDE_ROOM beat the room on the command line:\n%s", out)
+	}
+	t.Setenv("ASIDE_ROOM", "")
+	for _, args := range [][]string{{"chat", ""}, {"--seat", "alpha/host", "chat", "beta"}, {"--room", "alpha", "chat", "beta"}} {
+		typing(t, "nowhere\n", func() {
+			if _, err := aside(args...); !isUsage(err) {
+				t.Fatalf("aside %q: %v", args, err)
+			}
+		})
+	}
+	if out := must(t, "history", "--room", "alpha") + must(t, "history", "--room", "beta"); strings.Contains(out, "nowhere") {
+		t.Fatalf("a refused chat posted:\n%s", out)
+	}
+}
+
+func TestExplicitArgumentsAreChecked(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_SESSION", "s")
+	if err := fails(t, "--as needs a seat name", "open", "--as", "", "goal"); !isUsage(err) {
+		t.Fatal("an empty --as is a usage error")
+	}
+	for _, peers := range []string{"0", "1"} {
+		if err := fails(t, "--peers is at least 2", "debate", "--peers", peers, "question"); !isUsage(err) {
+			t.Fatal("too few peers is a usage error")
+		}
+	}
+	if out := must(t, "rooms"); !strings.Contains(out, "no seats") {
+		t.Fatalf("a refused command created a room:\n%s", out)
+	}
+	must(t, "open", "--board", "handoff", "notes")
+	if out := must(t, "--json", "boards"); !strings.Contains(out, `"seats":1`) || strings.Contains(out, `"name":""`) {
+		t.Fatalf("boards --json:\n%s", out)
+	}
+	// A participant has one seat in a room. Naming another one is a mistake, not a second seat.
+	t.Setenv("ASIDE_SESSION", "")
+	t.Setenv("ASIDE_PARTICIPANT", "app")
+	must(t, "join", "handoff", "writer")
+	if err := fails(t, "sits in handoff as writer", "say", "--seat", "handoff/other", "x"); !isUsage(err) {
+		t.Fatal("a wrong seat for a participant is a usage error")
+	}
+	if out := must(t, "say", "--seat", "handoff/writer", "a note"); !strings.Contains(out, "as writer") {
+		t.Fatalf("the participant's own seat:\n%s", out)
+	}
+}
+
+// What a machine presents to one hub must be useless on another.
+func TestCredentialsAndSeatsBelongToOneHub(t *testing.T) {
+	home := shell(t)
+	t.Setenv("ASIDE_SESSION", "s")
+	credential := func() string {
+		t.Helper()
+		id, err := loadIdent()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := newClient(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.close()
+		id.scope = func() (string, error) { return c.scope(context.Background()) }
+		actor, err := id.actor("r-0123456789ab", "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return actor
+	}
+	local := credential()
+	var urls []string
+	for range 2 {
+		h, err := hub.Open(filepath.Join(t.TempDir(), "hub"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		srv := httptest.NewServer((&hub.Server{Hub: h}).Handler())
+		defer srv.Close()
+		urls = append(urls, srv.URL)
+	}
+	t.Setenv("ASIDE_URL", urls[0])
+	first := credential()
+	must(t, "open", "--board", "notes", "kept on the first hub")
+	if out := must(t, "rooms"); !strings.Contains(out, "notes/host") {
+		t.Fatalf("the seat on the first hub:\n%s", out)
+	}
+	t.Setenv("ASIDE_URL", urls[1])
+	second := credential()
+	if first == local || second == local || first == second {
+		t.Fatal("one credential is used for the same seat on different hubs")
+	}
+	if out := must(t, "rooms"); !strings.Contains(out, "no seats") {
+		t.Fatalf("seats taken on one hub were offered to another:\n%s", out)
+	}
+	t.Setenv("ASIDE_URL", urls[0])
+	if credential() != first {
+		t.Fatal("a seat's credential on a hub changed between two commands")
+	}
+	if out := must(t, "say", "back on the first hub"); !strings.Contains(out, "to notes as host") {
+		t.Fatalf("the seat on the first hub was forgotten:\n%s", out)
+	}
+}
+
+func TestAHubThatSaysNothingDoesNotHoldACommand(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	allowance := netAllowance
+	netAllowance = 100 * time.Millisecond
+	defer func() { netAllowance = allowance }()
+	r := &remote{cfg: hubConfig{URL: srv.URL}, http: &http.Client{}}
+	began := time.Now()
+	_, err := r.once(context.Background(), &hub.Request{Op: "read", Room: "r-0123456789ab", WaitMS: 50})
+	var he *hub.Error
+	if !errors.As(err, &he) || he.Code != hub.Unavailable || time.Since(began) > 2*time.Second {
+		t.Fatalf("after %s: %v", time.Since(began), err)
+	}
+	if !retryable(err) {
+		t.Fatal("a hub that did not answer in time should be asked again")
+	}
+}
+
+func TestServeCreatesTheDirectoryOfItsTokenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "aside", "token")
+	token, created, err := hubToken(path)
+	if err != nil || !created || len(token) < 32 {
+		t.Fatalf("%q %v %v", token, created, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatal("the token file must be private")
+	}
+	if again, created, err := hubToken(path); err != nil || created || again != token {
+		t.Fatalf("the token changed on the second start: %v %v", created, err)
+	}
+}
+
+func TestAReadSaysWhereASealedRoundStands(t *testing.T) {
+	var out bytes.Buffer
+	a := &app{out: &out}
+	a.batch(&hub.Batch{Room: "r-0123456789ab", Seat: "a", Status: "messages", Through: 4, Phase: "blind", Pending: []string{"b"},
+		Events: []hub.Event{{Seq: 4, From: "host", Kind: "say", Text: "update", Time: time.Now()}}})
+	a.batch(&hub.Batch{Room: "r-0123456789ab", Seat: "a", Status: "timeout", Through: 4, Phase: "blind", Pending: []string{"b"}, Events: []hub.Event{}})
+	a.batch(&hub.Batch{Room: "r-0123456789ab", Seat: "a", Status: "messages", Through: 5, Revealed: true, Events: []hub.Event{}})
+	want := "#4 host: update\n" +
+		"-- 1 new for r-0123456789ab/a, read through #4. The round is still sealed, waiting for b\n" +
+		"-- timeout: nothing new for r-0123456789ab/a after #4. The seat stays active. The round is still sealed, waiting for b\n" +
+		"-- 0 new for r-0123456789ab/a, read through #5. The round is revealed\n"
+	if got := out.String(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }

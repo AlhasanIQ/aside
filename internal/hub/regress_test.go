@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +60,7 @@ func TestListenSurvivesAPrune(t *testing.T) {
 		t.Fatal("no wake before the prune")
 	}
 	do(t, h, Request{Op: "close", Actor: who("host"), Room: room})
-	if n, err := h.Prune(0); err != nil || n != 1 {
+	if n, _, err := h.Prune(0); err != nil || n != 1 {
 		t.Fatalf("prune: %d %v", n, err)
 	}
 	time.Sleep(100 * time.Millisecond) // the listener notices its index directory is gone
@@ -115,40 +114,11 @@ func TestRetriedJoinGetsItsCatchUpAgain(t *testing.T) {
 	if do(t, h, join).Resumed {
 		t.Fatal("a retried join of an empty room looked like a second agent")
 	}
-	// A different request for the same seat is still a resume, and reads nothing.
-	if res = do(t, h, Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer", Nonce: "j3"}); !res.Resumed || res.Inbox != nil {
+	// A different request for the same seat is someone else unless it says it is coming back,
+	// and coming back reads nothing.
+	refuse(t, h, Conflict, Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer", Nonce: "j3"})
+	if res = do(t, h, Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer", Nonce: "j4", Resume: true}); !res.Resumed || res.Inbox != nil {
 		t.Fatalf("a second join read for the seat: %+v", res)
-	}
-}
-
-// A crash between the append and the save of room.json must heal on the retry.
-func TestRetryHealsACrashAfterTheAppend(t *testing.T) {
-	h, room := debate(t)
-	do(t, h, Request{Op: "join", Actor: who("a"), Room: room, Name: "a"})
-	do(t, h, Request{Op: "join", Actor: who("b"), Room: room, Name: "b"})
-	do(t, h, Request{Op: "submit", Actor: who("a"), Room: room, Text: "A"})
-	before, _ := os.ReadFile(h.file(room, "room.json"))
-	do(t, h, Request{Op: "submit", Actor: who("b"), Room: room, Text: "B"})
-	// Put room.json back to what it was before the last answer: the log has both answers, the room does not know.
-	os.WriteFile(h.file(room, "room.json"), before, 0o600)
-	v := do(t, h, Request{Op: "submit", Actor: who("b"), Room: room, Text: "B"}).Room
-	answers := 0
-	for _, e := range do(t, h, Request{Op: "history", Room: room}).Events {
-		if e.Kind == "answer" {
-			answers++
-		}
-	}
-	if v.Phase != "discussion" || answers != 2 {
-		t.Fatalf("after the retry: phase %s with %d answers", v.Phase, answers)
-	}
-
-	done := Request{Op: "post", Actor: who("a"), Room: room, Kind: "done", Text: "conclusion", Key: "k"}
-	before, _ = os.ReadFile(h.file(room, "room.json"))
-	do(t, h, done)
-	os.WriteFile(h.file(room, "room.json"), before, 0o600)
-	do(t, h, done)
-	if v = do(t, h, Request{Op: "status", Room: room}).Room; v.Members[1].State != "done" || v.LastSeq != 6 {
-		t.Fatalf("a replayed done did not end the seat, or posted twice: %+v", v)
 	}
 }
 
@@ -183,24 +153,4 @@ func TestOneRequestIsBounded(t *testing.T) {
 		t.Fatalf("keyed retry posted twice: %d then %d", first.Seq, again.Seq)
 	}
 	refuse(t, h, Limit, Request{Op: "seats", Actors: make([]string, maxActors+1)})
-}
-
-// A room from an older release is reported clearly, left alone, and removed only once it must have ended.
-func TestRoomsFromAnOlderReleaseAreLeftAlone(t *testing.T) {
-	h := newHub(t)
-	old := "r-0000000000aa"
-	os.MkdirAll(h.dir(old), 0o700)
-	os.WriteFile(h.file(old, "room.json"), []byte(`{"room":"r-0000000000aa","goal":"old","closed":true,"members":[],"events":[]}`), 0o600)
-	_, err := h.Do(context.Background(), &Request{Op: "status", Room: old})
-	if code(err) != Gone || !strings.Contains(err.Error(), "another version") {
-		t.Fatalf("status of an old room: %v", err)
-	}
-	if n, err := h.Prune(0); err != nil || n != 0 {
-		t.Fatalf("pruned a room it cannot read: %d %v", n, err)
-	}
-	long := time.Now().Add(-MaxLifetime - time.Hour)
-	os.Chtimes(h.file(old, "room.json"), long, long)
-	if n, err := h.Prune(0); err != nil || n != 1 {
-		t.Fatalf("an old room past any lifetime should go: %d %v", n, err)
-	}
 }
