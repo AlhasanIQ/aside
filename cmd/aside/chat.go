@@ -10,10 +10,12 @@ import (
 	"strings"
 
 	"golang.org/x/term"
+
+	"github.com/AlhasanIQ/aside/internal/hub"
 )
 
-// Keep the input prompt and partially typed line intact when a peer posts.
-func chatTerminal() (io.Writer, func() (string, error), func(), error) {
+// chatTerminal keeps the prompt and a half-typed line intact when a post arrives.
+func chatTerminal(plain io.Writer) (io.Writer, func() (string, error), func(), error) {
 	in, out := int(os.Stdin.Fd()), int(os.Stdout.Fd())
 	if term.IsTerminal(in) && term.IsTerminal(out) {
 		state, err := term.MakeRaw(in)
@@ -25,12 +27,12 @@ func chatTerminal() (io.Writer, func() (string, error), func(), error) {
 			io.Writer
 		}{os.Stdin, os.Stdout}, "> ")
 		if w, h, err := term.GetSize(out); err == nil && w > 0 && h > 0 {
-			t.SetSize(w, h)
+			_ = t.SetSize(w, h)
 		}
-		return t, t.ReadLine, func() { term.Restore(in, state) }, nil
+		return t, t.ReadLine, func() { _ = term.Restore(in, state) }, nil
 	}
 	scan := bufio.NewScanner(os.Stdin)
-	scan.Buffer(make([]byte, 1024), maxBody+2)
+	scan.Buffer(make([]byte, 1024), hub.MaxText+2)
 	read := func() (string, error) {
 		if scan.Scan() {
 			return scan.Text(), nil
@@ -40,32 +42,66 @@ func chatTerminal() (io.Writer, func() (string, error), func(), error) {
 		}
 		return "", io.EOF
 	}
-	return os.Stdout, read, func() {}, nil
+	return plain, read, func() {}, nil
 }
 
-func (s *store) chat(ctx context.Context, id, name string) error {
-	r, err := s.load(id)
+func runChat(ctx context.Context, a *app, args []string) error {
+	if a.f.json || len(args) > 1 || (a.f.room != "" && len(args) > 0) {
+		return usagef("usage: aside chat [--as NAME] [ROOM]; for a structured stream use aside watch --json")
+	}
+	ref := seatRef{room: a.f.room, name: a.f.as}
+	if len(args) == 1 {
+		ref.room = args[0]
+	}
+	if a.f.seat != "" {
+		var err error
+		if ref, err = parseSeat(a.f.seat); err != nil {
+			return err
+		}
+	}
+	if ref.room == "" || ref.name == "" {
+		// Come back to the seat this terminal already has, if there is exactly one.
+		held := a.id.held()
+		if ref.room != "" {
+			held = nil
+			for _, s := range a.id.held() {
+				if s.room == ref.room {
+					held = append(held, s)
+				}
+			}
+		}
+		if len(held) == 1 && ref.name == "" {
+			ref = held[0]
+		}
+	}
+	if ref.name == "" {
+		ref.name = "you"
+	}
+	if !hub.ValidRoom(ref.room) {
+		return usagef("usage: aside chat [--as NAME] ROOM")
+	}
+	actor, err := a.id.actor(ref.room, ref.name)
 	if err != nil {
 		return err
 	}
-	if r.Phase == "blind" && r.person(s.actor) == nil {
-		return errors.New("observe with aside watch during blind openings; invited peers use aside join ROOM NAME")
-	}
-	if m := r.person(s.actor); m != nil && name == "" {
-		name = m.Name
-	}
-	if name == "" {
-		name = "you"
-	}
-	if _, err = s.join(id, name); err != nil {
+	res, err := a.c.do(ctx, &hub.Request{Op: "join", Room: ref.room, Name: ref.name, Via: a.id.via, Actor: actor, Observer: true})
+	if err != nil {
 		return err
 	}
-	w, read, restore, err := chatTerminal()
+	a.id.remember(ref)
+	w, read, restore, err := chatTerminal(a.out)
 	if err != nil {
 		return err
 	}
 	defer restore()
-	fmt.Fprintf(w, "%s · %s\n%s\nType a message and press Enter. Ctrl-D detaches.\n", id, name, r.Goal)
+	a.out = w
+	a.view(res.Room)
+	if res.Inbox != nil {
+		for _, e := range res.Inbox.Events {
+			a.event(e, false)
+		}
+	}
+	fmt.Fprintln(w, "Type a message and press Enter. Ctrl-D detaches and keeps the seat.")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -87,21 +123,24 @@ func (s *store) chat(ctx context.Context, id, name string) error {
 			}
 		}
 	}()
-
 	type delivery struct {
-		batch batch
+		batch *hub.Batch
 		err   error
 	}
 	inbox := make(chan delivery)
 	go func() {
 		for {
-			b, err := s.next(ctx, id, maxLifetime, false)
+			res, err := a.c.do(ctx, &hub.Request{Op: "read", Room: ref.room, Actor: actor, WaitMS: hub.MaxLifetime.Milliseconds()})
+			d := delivery{err: err}
+			if err == nil {
+				d.batch = res.Inbox
+			}
 			select {
-			case inbox <- delivery{b, err}:
+			case inbox <- d:
 			case <-ctx.Done():
 				return
 			}
-			if err != nil || b.Status == "closed" || b.Status == "expired" {
+			if err != nil || d.batch.Status == "closed" || d.batch.Status == "expired" {
 				return
 			}
 		}
@@ -121,26 +160,25 @@ func (s *store) chat(ctx context.Context, id, name string) error {
 			if msg == "" {
 				continue
 			}
-			if err := validText(msg); err != nil {
-				fmt.Fprintln(w, err)
-				continue
-			}
-			e, err := s.post(id, "say", msg, "", 0)
+			res, err := a.c.do(ctx, &hub.Request{Op: "post", Room: ref.room, Actor: actor, Kind: "say", Text: msg})
 			if err != nil {
+				var he *hub.Error
+				if errors.As(err, &he) && he.Code != hub.Gone {
+					fmt.Fprintln(w, "not sent:", err)
+					continue
+				}
 				return err
 			}
-			fmt.Fprintf(w, "Sent #%d.\n", e.Seq)
+			fmt.Fprintf(w, "Sent #%d.\n", res.Sent.Seq)
 		case d := <-inbox:
 			if d.err != nil {
 				return d.err
 			}
 			for _, e := range d.batch.Events {
-				if err := writeEvent(w, e); err != nil {
-					return err
-				}
+				a.event(e, false)
 			}
 			if d.batch.Status == "closed" || d.batch.Status == "expired" {
-				fmt.Fprintln(w, d.batch.Status)
+				a.batch(&hub.Batch{Room: d.batch.Room, Seat: d.batch.Seat, Status: d.batch.Status})
 				return nil
 			}
 		}

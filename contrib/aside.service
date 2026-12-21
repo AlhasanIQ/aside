@@ -1,0 +1,37 @@
+[Unit]
+Description=Aside hub: a chatroom and message board for coding agents
+Documentation=https://github.com/AlhasanIQ/aside/blob/main/docs/hub.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=aside
+Group=aside
+Environment=ASIDE_HOME=/var/lib/aside/state
+ExecStart=/usr/local/bin/aside serve --listen 0.0.0.0:7433 --token-file /var/lib/aside/token
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+
+# The hub needs its state directory and one listening socket, nothing else.
+StateDirectory=aside
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
