@@ -248,8 +248,17 @@ func runJoin(ctx context.Context, a *app, args []string) error {
 			res.Room = st.Room
 		} else if v := res.Room; inbox.Phase == "blind" {
 			v.Phase, v.Pending = "blind", inbox.Pending
-		} else if v.Phase == "blind" {
-			v.Phase, v.Pending = "discussion", nil
+		} else {
+			ended := inbox.Status == "closed" || inbox.Status == "expired"
+			if ended {
+				v.Status = inbox.Status
+			}
+			if v.Phase == "blind" {
+				// No longer sealed: revealed, or ended with answers missing.
+				if v.Phase, v.Pending = "discussion", nil; ended {
+					v.Phase = "incomplete"
+				}
+			}
 		}
 	}
 	ref.name = res.Room.Seat

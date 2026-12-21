@@ -770,6 +770,31 @@ func TestAJoinDoesNotCallARevealedRoundSealed(t *testing.T) {
 	if res.Room.Phase == "blind" || len(res.Room.Pending) != 0 || res.Inbox.Phase == "blind" {
 		t.Fatalf("the answers were returned under a room described as sealed: %+v and %+v", res.Room, res.Inbox)
 	}
+	// The whole description is of the room after the read: the seat has read what it was given.
+	for _, m := range res.Room.Members {
+		if m.Name == "late" && (m.Unread != 0 || m.Seen != res.Inbox.Through) {
+			t.Fatalf("the join says its own posts are unread: %+v, read through #%d", m, res.Inbox.Through)
+		}
+	}
+	if res.Room.LastSeq < res.Inbox.Through {
+		t.Fatalf("the room is described as of #%d, before the posts it came with (#%d)", res.Room.LastSeq, res.Inbox.Through)
+	}
+
+	// When the room cannot be described again, the posts are returned all the same, under
+	// what the read itself knew of the round.
+	h, room = debate(t)
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: room, Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: room, Name: "b"})
+	answer(t, h, room, "a", "A")
+	h.stale = true
+	h.joined = func() {
+		h.joined = nil
+		answer(t, h, room, "b", "B")
+	}
+	res = do(t, h, Request{Op: "join", Actor: who("late"), Room: room, Name: "late", Observer: true})
+	if got := texts(res.Inbox.Events); !strings.Contains(got, "B") || res.Room.Phase != "discussion" || len(res.Room.Pending) != 0 {
+		t.Fatalf("without a second description: %q under %+v", got, res.Room)
+	}
 }
 
 // A board that has dropped part of a batch does not pass the rest off as a repeat of it.

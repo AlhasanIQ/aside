@@ -111,8 +111,14 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 			b.Status = "timeout"
 		}
 		// The room is described as of the posts just read, never as it was before them: a
-		// round revealed in between must not be shown as sealed above its own answers.
-		v.Status, v.Phase, v.Pending = r.status(time.Now()), r.phase(), r.pending()
+		// round revealed in between must not be shown as sealed above its own answers, and
+		// the seat has read what it was just given. The posts are already taken from the
+		// inbox, so a description that cannot be had again does not stop them.
+		if after, err := h.status(actor, q.Room); err == nil && !h.stale {
+			v = after
+		} else {
+			v.Status, v.Phase, v.Pending = r.status(time.Now()), r.phase(), r.pending()
+		}
 		return &Response{Room: v, Inbox: &b}, nil
 	case "post":
 		e, err := h.post(actor, q)

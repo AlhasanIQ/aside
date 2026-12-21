@@ -262,6 +262,7 @@ type Hub struct {
 
 	cut    func() bool // tests: stop a commit after the room is saved and before its events are appended
 	joined func()      // tests: run between a join and the read that follows it
+	stale  bool        // tests: a join cannot describe the room again after its read
 }
 
 // Open prepares a private state directory and returns its hub.
