@@ -46,6 +46,7 @@ type room struct {
 	Goal    string    `json:"goal"`
 	Owner   string    `json:"owner"`
 	Created time.Time `json:"created"`
+	Gen     string    `json:"gen"` // random, set once: a board created again under the same name is another room
 	Expires time.Time `json:"expires,omitzero"`
 	Limit   int       `json:"limit"`
 	Closed  time.Time `json:"closed,omitzero"`
@@ -190,6 +191,7 @@ type mark struct {
 	Nonce    string `json:"nonce,omitempty"`
 	From     pos    `json:"from"`
 	To       pos    `json:"to"`
+	N        int    `json:"n,omitempty"`        // how many posts it delivered
 	Revealed bool   `json:"revealed,omitempty"` // it passed the publication of the seat's own answer
 }
 

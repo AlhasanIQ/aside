@@ -242,9 +242,14 @@ func runJoin(ctx context.Context, a *app, args []string) error {
 			return err
 		}
 		inbox = r.Inbox
-		// Describe the room as of the posts just read, not as it was before them.
-		if res, err = a.c.do(ctx, &hub.Request{Op: "status", Room: ref.room, Actor: actor}); err != nil {
-			return err
+		// Describe the room as of the posts just read, not as it was before them. The posts
+		// are already taken from the inbox, so a description that cannot be had does not stop them.
+		if st, err := a.c.do(ctx, &hub.Request{Op: "status", Room: ref.room, Actor: actor}); err == nil {
+			res.Room = st.Room
+		} else if v := res.Room; inbox.Phase == "blind" {
+			v.Phase, v.Pending = "blind", inbox.Pending
+		} else if v.Phase == "blind" {
+			v.Phase, v.Pending = "discussion", nil
 		}
 	}
 	ref.name = res.Room.Seat
@@ -440,11 +445,11 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 	}
 	// The answer is for the round that is open now. If the request is delayed past the end
 	// of that round, it must not become an answer to the next one.
-	round, born, err := a.round(ctx, ref.room, actor)
+	round, gen, err := a.round(ctx, ref.room, actor)
 	if err != nil {
 		return err
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "submit", Room: ref.room, Actor: actor, Text: text, Round: round, Born: born})
+	res, err := a.c.do(ctx, &hub.Request{Op: "submit", Room: ref.room, Actor: actor, Text: text, Round: round, Gen: gen})
 	if err != nil {
 		return err
 	}
@@ -460,17 +465,17 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 }
 
 // round finds the question of the room's latest sealed round, by its post number, and the
-// room's own creation time. A request that carries both cannot act on any other round.
-func (a *app) round(ctx context.Context, room, actor string) (seq int, born int64, err error) {
+// room's own random mark. A request that carries both cannot act on any other round.
+func (a *app) round(ctx context.Context, room, actor string) (seq int, gen string, err error) {
 	res, err := a.c.do(ctx, &hub.Request{Op: "status", Room: room, Actor: actor})
 	if err != nil {
-		return 0, 0, err
+		return 0, "", err
 	}
 	if res.Room.Round == 0 {
 		// Sent without a question to name, the request could act on a round that begins later.
-		return 0, 0, &hub.Error{Code: hub.Invalid, Msg: fmt.Sprintf("%s has had no sealed round; post with aside say", room)}
+		return 0, "", &hub.Error{Code: hub.Invalid, Msg: fmt.Sprintf("%s has had no sealed round; post with aside say", room)}
 	}
-	return res.Room.Round, res.Room.Born, nil
+	return res.Room.Round, res.Room.Gen, nil
 }
 
 func runReveal(ctx context.Context, a *app, args []string) error {
@@ -481,11 +486,11 @@ func runReveal(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	round, born, err := a.round(ctx, ref.room, actor)
+	round, gen, err := a.round(ctx, ref.room, actor)
 	if err != nil {
 		return err
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "reveal", Room: ref.room, Actor: actor, Round: round, Born: born})
+	res, err := a.c.do(ctx, &hub.Request{Op: "reveal", Room: ref.room, Actor: actor, Round: round, Gen: gen})
 	if err != nil {
 		return err
 	}

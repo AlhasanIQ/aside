@@ -144,7 +144,7 @@ type View struct {
 	Pending   []string  `json:"pending,omitempty"`    // seats that still owe a sealed answer
 	OpenSeats int       `json:"open_seats,omitempty"` // sealed-round seats nobody has joined yet
 	Round     int       `json:"round,omitempty"`      // the post that asked the latest sealed round's question
-	Born      int64     `json:"born,omitempty"`       // when the room was created, in Unix milliseconds
+	Gen       string    `json:"gen,omitempty"`        // random, set when the room was created
 	Seat      string    `json:"seat,omitempty"`       // the caller's seat
 	Members   []Member  `json:"members"`
 	Seats     int       `json:"seats,omitempty"` // boards listing: how many seats, in place of the members
@@ -224,11 +224,11 @@ type Request struct {
 	Unread bool `json:"unread,omitempty"`
 	Show   bool `json:"show,omitempty"` // submit: return the caller's own sealed answer
 	// Round names the question a submit or a reveal is for, by its post number. A request
-	// that arrives after that round ended does not touch the one that followed it. Born
+	// that arrives after that round ended does not touch the one that followed it. Gen
 	// names the room itself, as status reports it: a board created again under the name
 	// of one that was removed is a different room.
-	Round int   `json:"round,omitempty"`
-	Born  int64 `json:"born,omitempty"`
+	Round int    `json:"round,omitempty"`
+	Gen   string `json:"gen,omitempty"`
 
 	// sliced marks a wait the server cut short of the caller's deadline, so held posts stay held.
 	sliced bool

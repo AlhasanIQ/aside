@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -723,7 +724,7 @@ func TestRoundCommandsNameTheirRoundAndRoom(t *testing.T) {
 	var v struct {
 		Room  string
 		Round int
-		Born  int64
+		Gen   string
 	}
 	json.Unmarshal([]byte(must(t, "--json", "debate", "what is the root cause?")), &v)
 	t.Setenv("ASIDE_SESSION", "peer-a")
@@ -732,14 +733,54 @@ func TestRoundCommandsNameTheirRoundAndRoom(t *testing.T) {
 	t.Setenv("ASIDE_SESSION", "host")
 	must(t, "reveal")
 	json.Unmarshal([]byte(must(t, "--json", "status")), &v)
-	if v.Round == 0 || v.Born == 0 {
+	if v.Round == 0 || v.Gen == "" {
 		t.Fatalf("status names no round or no room: %+v", v)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	for _, op := range []string{"submit", "reveal"} {
-		if q := sent[op]; q.Round != v.Round || q.Born != v.Born || q.Key == "" {
-			t.Fatalf("%s was sent as round %d of room %d with key %q, want round %d of room %d", op, q.Round, q.Born, q.Key, v.Round, v.Born)
+		if q := sent[op]; q.Round != v.Round || q.Gen != v.Gen || q.Key == "" {
+			t.Fatalf("%s was sent as round %d of room %s with key %q, want round %d of room %s", op, q.Round, q.Gen, q.Key, v.Round, v.Gen)
 		}
+	}
+}
+
+// Coming back to a seat reads its unread posts and then describes the room. When the
+// description cannot be had, the posts already taken from the inbox are still printed.
+func TestAResumedJoinPrintsItsPostsWithoutADescription(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_KEY", strings.Repeat("k", 40))
+	h, err := hub.Open(filepath.Join(t.TempDir(), "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	var broken atomic.Bool
+	inner := (&hub.Server{Hub: h}).Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var q hub.Request
+		if json.Unmarshal(body, &q) == nil && q.Op == "status" && broken.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, `{"error":{"code":"internal","message":"the hub could not complete the request"}}`)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("ASIDE_URL", srv.URL)
+	t.Setenv("ASIDE_SESSION", "host")
+	var v struct{ Room string }
+	json.Unmarshal([]byte(must(t, "--json", "open", "a room to come back to")), &v)
+	t.Setenv("ASIDE_SESSION", "guest")
+	must(t, "join", v.Room, "guest")
+	t.Setenv("ASIDE_SESSION", "host")
+	must(t, "say", "written while the guest was away")
+	t.Setenv("ASIDE_SESSION", "guest")
+	broken.Store(true)
+	if out := must(t, "join", v.Room, "guest"); !strings.Contains(out, "written while the guest was away") {
+		t.Fatalf("the post was taken from the inbox and not printed:\n%s", out)
 	}
 }

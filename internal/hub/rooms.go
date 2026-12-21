@@ -24,7 +24,7 @@ func (h *Hub) open(actor string, q *Request) (*View, error) {
 		return nil, err
 	}
 	now := time.Now().UTC()
-	r := &room{Goal: q.Text, Owner: actor, Created: now, Limit: q.Limit,
+	r := &room{Goal: q.Text, Owner: actor, Created: now, Gen: rand.Text(), Limit: q.Limit,
 		Members: []member{{ID: actor, Name: name, About: q.About, Via: q.Via, Joined: now}}}
 	switch {
 	case q.Board != "":
@@ -406,14 +406,6 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 		if err != nil {
 			return Batch{}, nil, err
 		}
-		// A board may have dropped some of that batch since. Part of it is not a repeat of it.
-		want := again.From.Seq + 1
-		for i := 0; i < len(entries) && entries[i].Seq == want && want <= again.To.Seq; i++ {
-			want++
-		}
-		if want <= again.To.Seq {
-			return Batch{}, nil, fail(Gone, "%s no longer keeps all the posts of that read (#%d to #%d); aside history shows what it holds", id, again.From.Seq+1, again.To.Seq)
-		}
 		for i := range entries {
 			switch e := &entries[i]; {
 			case !mine(e):
@@ -422,6 +414,10 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 			case e.Seq > cur.Seen.Seq:
 				b.More++
 			}
+		}
+		// A board may have dropped posts of that batch since. What is left is not a repeat of it.
+		if len(b.Events) != again.N {
+			return Batch{}, nil, fail(Gone, "%s no longer keeps all the posts of that read (%d of %d are left, up to #%d); aside history shows what it holds", id, len(b.Events), again.N, again.To.Seq)
 		}
 		status, err := about()
 		if err != nil {
@@ -492,7 +488,7 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 	moved := through != cur.Seen
 	cur.Seen = through
 	if len(b.Events) > 0 || o.mark || revealed {
-		cur.remember(mark{Nonce: o.nonce, From: start, To: through, Revealed: revealed})
+		cur.remember(mark{Nonce: o.nonce, From: start, To: through, N: len(b.Events), Revealed: revealed})
 		moved = true
 	}
 	if moved {
@@ -673,7 +669,7 @@ func (h *Hub) view(r *room, hd head, actor string) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Room: r.ID, Board: r.Board, Goal: r.Goal, Status: r.status(time.Now()), Phase: r.phase(), Born: r.Created.UnixMilli(),
+	v := &View{Room: r.ID, Board: r.Board, Goal: r.Goal, Status: r.status(time.Now()), Phase: r.phase(), Gen: r.Gen,
 		Posts: hd.Posts, Limit: r.Limit, LastSeq: hd.Seq, Expires: r.Expires, Members: make([]Member, 0, len(r.Members))}
 	if rd := r.Round; rd != nil {
 		v.Round = rd.Seq

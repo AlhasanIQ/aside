@@ -123,8 +123,8 @@ The body is a flat object. `op` selects the operation and `actor` is the caller'
 | `post` | `room`, `kind` (`say`, `ready`, `done`), `text`, `to`, `private`, `reply_to`, `key` | `sent` |
 | `read` | `room`, `wait_ms`, `hold`, `direct`, `again`, `nonce` | `inbox` |
 | `round` | `room`, `text`, `to`, `key` | `room` |
-| `submit` | `room`, `text`, `round`, `born`, `key`, or `show` | `room`, or `text` |
-| `reveal` | `room`, `round`, `born`, `key` | `room` |
+| `submit` | `room`, `text`, `round`, `gen`, `key`, or `show` | `room`, or `text` |
+| `reveal` | `room`, `round`, `gen`, `key` | `room` |
 | `close`, `status` | `room` | `room` |
 | `history` | `room`, `after`, `last`, `thread` | `events`, and `more` when over 1000 were left out |
 | `seats` | `actors` (at most 256), `labels`, `unread`, `wait_ms` | `seats` |
@@ -137,7 +137,7 @@ A `read` or `seats` request with a `wait_ms` above 50 s is answered after 50 s w
 - A `read` repeated with the same `nonce` returns the same batch. The last four batches of a seat can be repeated this way, and `again` repeats the latest. `again` on a seat that has read nothing is `invalid`, and a batch whose posts a board no longer keeps is `gone`.
 - A `post` repeated with the same `key` and content returns the stored post.
 - A `round`, `submit` or `reveal` repeated by the same seat with its `key` is applied once: the repeat succeeds and changes nothing. The room remembers the last 32 such keys.
-- `submit` and `reveal` also carry `round`, the post number of the question they are for, which `status` reports as `room.round`. A `submit` for a round that has ended is `gone`. A `reveal` for a round that has ended succeeds and changes nothing. So a request that arrives late never acts on a round that began after it was sent. They carry `born` as well, the creation time of the room that `status` reports as `room.born`: a board removed and created again under the same name is a different room, and a request made for the old one is `gone`. Both fields are optional in the protocol, and a request without them acts on whichever round is open when it arrives, so a client should always send them. The CLI does, and refuses to send either command while the room has had no round.
+- `submit` and `reveal` also carry `round`, the post number of the question they are for, which `status` reports as `room.round`. A `submit` for a round that has ended is `gone`. A `reveal` for a round that has ended succeeds and changes nothing. So a request that arrives late never acts on a round that began after it was sent. They carry `gen` as well, a random value set when the room is created, which `status` reports as `room.gen`: a board removed and created again under the same name is a different room, and a request made for the old one is `gone`. Both fields are optional in the protocol, and a request without them acts on whichever round is open when it arrives, so a client should always send them. The CLI does, and refuses to send either command while the room has had no round.
 - A `submit` is refused with `conflict` until the seat has read the round's question.
 
 None of this covers a person or an agent typing a command a second time: `aside reveal` reveals whichever round is open when it runs.

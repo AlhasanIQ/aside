@@ -103,7 +103,7 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 		if h.joined != nil {
 			h.joined()
 		}
-		b, _, err := h.read(actor, q.Room, readOpts{nonce: q.Nonce, mark: q.Nonce != ""}, true)
+		b, r, err := h.read(actor, q.Room, readOpts{nonce: q.Nonce, mark: q.Nonce != ""}, true)
 		if err != nil {
 			return nil, err
 		}
@@ -112,9 +112,7 @@ func (h *Hub) do(ctx context.Context, q *Request) (*Response, error) {
 		}
 		// The room is described as of the posts just read, never as it was before them: a
 		// round revealed in between must not be shown as sealed above its own answers.
-		if v, err = h.status(actor, q.Room); err != nil {
-			return nil, err
-		}
+		v.Status, v.Phase, v.Pending = r.status(time.Now()), r.phase(), r.pending()
 		return &Response{Room: v, Inbox: &b}, nil
 	case "post":
 		e, err := h.post(actor, q)

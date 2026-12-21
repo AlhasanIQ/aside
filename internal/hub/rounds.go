@@ -116,7 +116,7 @@ func (h *Hub) submit(actor string, q *Request) (*View, error) {
 		if m == nil {
 			return false, fail(Denied, "no seat in %s for this caller; join with: aside join %s NAME", r.ID, r.ID)
 		}
-		if q.Born != 0 && q.Born != r.Created.UnixMilli() {
+		if q.Gen != "" && q.Gen != r.Gen {
 			return false, fail(Gone, "%s is not the room this answer was written for: it was removed and created again", r.ID)
 		}
 		if r.applied(actor, "submit", q.Key) {
@@ -173,7 +173,7 @@ func (h *Hub) forceReveal(actor string, q *Request) (*View, error) {
 		if r.member(actor) == nil || actor != r.Owner {
 			return false, fail(Denied, "only the seat that opened %s can reveal a round early", r.ID)
 		}
-		if q.Born != 0 && q.Born != r.Created.UnixMilli() {
+		if q.Gen != "" && q.Gen != r.Gen {
 			return false, fail(Gone, "%s is not the room this reveal was meant for: it was removed and created again", r.ID)
 		}
 		if r.applied(actor, "reveal", q.Key) {

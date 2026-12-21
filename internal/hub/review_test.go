@@ -733,19 +733,18 @@ func TestARequestForARemovedBoardDoesNotReachItsSuccessor(t *testing.T) {
 		return do(t, h, Request{Op: "round", Actor: who("p"), Room: "votes", Text: "the question", To: []string{"a", "b"}}).Room
 	}
 	first := start()
-	late := Request{Op: "reveal", Actor: who("p"), Room: "votes", Round: first.Round, Born: first.Born}
+	late := Request{Op: "reveal", Actor: who("p"), Room: "votes", Round: first.Round, Gen: first.Gen}
 	do(t, h, Request{Op: "close", Actor: who("p"), Room: "votes"})
 	if n, _, err := h.Prune(0); err != nil || n != 1 {
 		t.Fatalf("prune: %d %v", n, err)
 	}
-	time.Sleep(5 * time.Millisecond)
 	second := start()
-	if second.Round != first.Round || second.Born == first.Born {
+	if second.Round != first.Round || first.Gen == "" || second.Gen == first.Gen {
 		t.Fatalf("the test needs the same question number in a different room: %+v then %+v", first, second)
 	}
 	answer(t, h, "votes", "a", "A")
 	refuse(t, h, Gone, late)
-	lateAnswer := Request{Op: "submit", Actor: who("b"), Room: "votes", Text: "for the old board", Round: first.Round, Born: first.Born}
+	lateAnswer := Request{Op: "submit", Actor: who("b"), Room: "votes", Text: "for the old board", Round: first.Round, Gen: first.Gen}
 	read(t, h, "votes", "b")
 	refuse(t, h, Gone, lateAnswer)
 	if v := do(t, h, Request{Op: "status", Room: "votes"}).Room; v.Phase != "blind" || len(v.Pending) != 1 {
@@ -791,4 +790,21 @@ func TestAPartlyRotatedBatchIsNotRepeated(t *testing.T) {
 		t.Fatalf("the test needs a board that kept only the end of the batch: %q", got)
 	}
 	refuse(t, h, Gone, Request{Op: "read", Actor: who("p"), Room: "log", Again: true})
+
+	// A batch that began on a board already rotated is whole, and is repeated.
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "busy-log", Text: "notes", Limit: 10})
+	do(t, h, Request{Op: "join", Actor: who("w"), Room: "busy-log", Name: "w"})
+	for i := 1; i <= 21; i++ {
+		say(t, h, "busy-log", "w", fmt.Sprintf("note %d", i))
+	}
+	first := do(t, h, Request{Op: "read", Actor: who("p"), Room: "busy-log", Nonce: "n1"}).Inbox
+	if len(first.Events) != 10 || first.Events[0].Text != "note 12" {
+		t.Fatalf("the test needs a first read of a rotated board: %q", texts(first.Events))
+	}
+	for _, q := range []Request{{Again: true}, {Nonce: "n1"}} {
+		q.Op, q.Actor, q.Room = "read", who("p"), "busy-log"
+		if b := do(t, h, q).Inbox; texts(b.Events) != texts(first.Events) {
+			t.Fatalf("a whole batch was not repeated: %q", texts(b.Events))
+		}
+	}
 }
