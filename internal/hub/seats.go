@@ -51,7 +51,7 @@ func (h *Hub) seats(actors, labels []string, unreadOnly bool) ([]Seat, error) {
 			if !ValidRoom(e.Name()) {
 				continue
 			}
-			r, err := h.load(e.Name())
+			r, err := h.settled(e.Name())
 			if err != nil {
 				continue // a room that was pruned
 			}

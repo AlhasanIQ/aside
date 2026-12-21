@@ -40,6 +40,7 @@ const (
 	boardSeats   = 256
 	boardCatchUp = 20       // posts a new board seat starts with
 	batchBytes   = 16 << 10 // printed size of the posts one read returns; a single post is never split
+	batchLines   = 1000     // printed lines of the posts one read returns
 	batchEvents  = 64
 	historyMax   = 1000      // events returned by one history request
 	retryWindow  = 512 << 10 // bytes of journal tail searched for a retry key
@@ -142,6 +143,7 @@ type View struct {
 	Phase     string    `json:"phase,omitempty"`      // blind, discussion, incomplete
 	Pending   []string  `json:"pending,omitempty"`    // seats that still owe a sealed answer
 	OpenSeats int       `json:"open_seats,omitempty"` // sealed-round seats nobody has joined yet
+	Round     int       `json:"round,omitempty"`      // the post that asked the latest sealed round's question
 	Seat      string    `json:"seat,omitempty"`       // the caller's seat
 	Members   []Member  `json:"members"`
 	Seats     int       `json:"seats,omitempty"` // boards listing: how many seats, in place of the members
@@ -220,6 +222,9 @@ type Request struct {
 	Thread int  `json:"thread,omitempty"`
 	Unread bool `json:"unread,omitempty"`
 	Show   bool `json:"show,omitempty"` // submit: return the caller's own sealed answer
+	// Round names the question a submit or a reveal is for, by its post number. A request
+	// that arrives after that round ended does not touch the one that followed it.
+	Round int `json:"round,omitempty"`
 
 	// sliced marks a wait the server cut short of the caller's deadline, so held posts stay held.
 	sliced bool

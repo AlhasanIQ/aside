@@ -448,7 +448,8 @@ func TestChatGoesToTheRoomItWasGiven(t *testing.T) {
 		t.Fatalf("ASIDE_ROOM beat the room on the command line:\n%s", out)
 	}
 	t.Setenv("ASIDE_ROOM", "")
-	for _, args := range [][]string{{"chat", ""}, {"--seat", "alpha/host", "chat", "beta"}, {"--room", "alpha", "chat", "beta"}} {
+	for _, args := range [][]string{{"chat", ""}, {"--seat", "alpha/host", "chat", "beta"}, {"--room", "alpha", "chat", "beta"},
+		{"chat", "--room", "beta", "--seat", "alpha/host"}, {"chat", "--seat", "alpha/host", "--as", "guest"}} {
 		typing(t, "nowhere\n", func() {
 			if _, err := aside(args...); !isUsage(err) {
 				t.Fatalf("aside %q: %v", args, err)
@@ -600,4 +601,59 @@ func TestAReadSaysWhereASealedRoundStands(t *testing.T) {
 	if got := out.String(); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
+}
+
+func TestASeatThatOwesAnAnswerIsToldToSubmit(t *testing.T) {
+	var out bytes.Buffer
+	a := &app{out: &out}
+	a.batch(&hub.Batch{Room: "r-0123456789ab", Seat: "a", Status: "messages", Through: 9, Phase: "blind", Pending: []string{"a", "b"},
+		Events: []hub.Event{{Seq: 9, From: "host", Kind: "round", Text: "Q2", To: []string{"a", "b"}, Time: time.Now()}}})
+	want := "#9 host → a,b [sealed round]: Q2\n-- 1 new for r-0123456789ab/a, read through #9. A sealed round waits for your answer: aside submit\n"
+	if got := out.String(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A person comes back to the seat they had, in a room as on a board.
+func TestChatComesBackToItsSeat(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_SESSION", "host")
+	room := opened(t, "open", "a plain room")
+	typing(t, "from the host\n", func() { must(t, "chat", room) })
+	t.Setenv("ASIDE_SESSION", "person")
+	typing(t, "first visit\n", func() { must(t, "chat", "--as", "guest", room) })
+	typing(t, "second visit\n", func() { must(t, "chat", "--as", "guest", room) })
+	t.Setenv("ASIDE_SESSION", "")
+	typing(t, "third visit\n", func() { must(t, "chat", "--seat", room+"/guest") })
+	// Someone else asking for the same name, with nothing to show the seat is theirs, is refused.
+	typing(t, "an impostor\n", func() { fails(t, "already exists", "chat", "--as", "guest", room) })
+	// ASIDE_SEAT supplies a default room; --as still chooses the name.
+	t.Setenv("ASIDE_SEAT", room+"/host")
+	typing(t, "as another seat\n", func() { must(t, "chat", "--as", "visitor") })
+	out := must(t, "history", "--room", room)
+	for _, line := range []string{"host: from the host", "guest: first visit", "guest: second visit", "guest: third visit", "visitor: as another seat"} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("missing %q:\n%s", line, out)
+		}
+	}
+	if strings.Contains(out, "impostor") {
+		t.Fatalf("a refused chat posted:\n%s", out)
+	}
+}
+
+// A hub that cannot be reached is an error, not a session without seats.
+func TestAnUnreachableHubIsNotAnEmptySession(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_SESSION", "s")
+	t.Setenv("ASIDE_URL", "http://127.0.0.1:1")
+	pause := firstBackoff
+	firstBackoff = time.Millisecond
+	defer func() { firstBackoff = pause }()
+	for _, args := range [][]string{{"rooms"}, {"say", "hello"}, {"next", "--wait", "0s"}} {
+		if out, err := aside(args...); err == nil || !strings.Contains(err.Error(), "cannot reach the hub") {
+			t.Fatalf("aside %q: %v (output %q)", args, err, out)
+		}
+	}
+	must(t, "version")
+	must(t, "guide")
 }

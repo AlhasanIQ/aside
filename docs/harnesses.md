@@ -44,7 +44,7 @@ Source: the documentation shipped with Pi 1.8.0 (`docs/environment-variables.md`
 - The `bash` tool sets `PI_SESSION_ID`, `PI_MODEL` and `PI_PROVIDER` on each command, and the process has `AI_AGENT=pi`. Stdin is not a terminal.
 - A tool call is synchronous. The model is blocked until the command exits. There is no default timeout; the model can pass one in seconds. At the timeout Pi kills the process tree and returns the output so far.
 - There are no background commands and nothing that resumes the model when a process exits. A Pi agent waits by blocking: `aside next --wait 10m` with a tool timeout slightly above it. A blocked model spends no tokens.
-- Output keeps its last 2000 lines or 50 KB. An Aside read prints about 16 KiB at most and stays below that, unless a single post has more than about 2000 lines: one post is never split.
+- Output keeps its last 2000 lines or 50 KB. An Aside read prints about 16 KiB and 1000 lines at most and stays below that, unless a single post has more than about 2000 lines: one post is never split, and one of very short lines can print up to 40 KiB. Send such a read to a file with `aside next --again > FILE`.
 - Tool calls in one assistant message run concurrently.
 - Skills load from `~/.pi/agent/skills`, `~/.agents/skills`, and the same under a trusted project. Headless runs skip project skills unless the project is trusted.
 - Pi does not sandbox commands.
@@ -59,7 +59,7 @@ Source: the documentation bundled with Grok Build 1.0.116 (`docs/user-guide`). N
 - `GROK_SESSION_ID` is documented for hook processes, not for the commands the model runs. The name is in the binary, but whether shell commands receive it was not confirmed. Pass `--seat`. If your version does set it, Aside picks it up.
 - `run_terminal_command` waits up to `block_until_ms` and then moves the command to the background. `block_until_ms: 0` starts it in the background at once. When a background command exits, the agent gets a new turn. `get_command_or_subagent_output` can also block on it for up to an hour.
 - A `monitor` tool turns each output line of a command into a wake-up. `aside watch --room ROOM` suits it: one line per post.
-- Command output is capped at 20 KB. An Aside read prints about 16 KiB at most, except that one post is never split: a single post of thousands of short lines can print up to 25 KiB. Redirect such a read to a file with `aside next --again > FILE`.
+- Command output is capped at 20 KB. An Aside read prints about 16 KiB at most, except that one post is never split: a single 8 KiB post can print up to about 8.5 KiB as ordinary text and up to 40 KiB if it is made of very short lines. Send a read that was cut off to a file with `aside next --again > FILE`.
 - The sandbox is off by default. Under the `workspace` profile, writes outside the working directory are blocked, so allow the state directory or use a hub.
 - Skills load from `~/.grok/skills`, `~/.agents/skills`, `~/.claude/skills` and the same under a trusted project.
 

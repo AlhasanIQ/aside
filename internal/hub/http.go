@@ -36,11 +36,10 @@ type Server struct {
 	held atomic.Int64 // waiting slots in use
 }
 
-const (
-	maxBody = 64 << 10
-	// writeWindow is how long a client may take to accept one write before its request is dropped.
-	writeWindow = 30 * time.Second
-)
+const maxBody = 64 << 10
+
+// writeWindow is how long a client may take to accept one write before its request is dropped.
+var writeWindow = 30 * time.Second
 
 // admit reserves n waiting slots, or reports that the hub is full. Each blocked
 // request holds a connection, a goroutine and a file watch, and each participant
@@ -193,14 +192,18 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		}
 		// A client that stops reading must not hold the stream, and its slot, for ever.
 		_ = rc.SetWriteDeadline(time.Now().Add(writeWindow))
+		var err error
 		if v == nil {
-			if _, err := w.Write([]byte("\n")); err != nil {
-				return err
-			}
-		} else if err := json.NewEncoder(w).Encode(v); err != nil {
-			return err
+			_, err = w.Write([]byte("\n"))
+		} else {
+			err = json.NewEncoder(w).Encode(v)
 		}
-		return rc.Flush()
+		if err == nil {
+			err = rc.Flush()
+		}
+		// The deadline bounds one write. Left armed, it would end a healthy idle stream.
+		_ = rc.SetWriteDeadline(time.Time{})
+		return err
 	}
 	// A blank line every slice keeps idle proxies from closing the stream and finds dead clients.
 	ctx, cancel := context.WithCancel(r.Context())

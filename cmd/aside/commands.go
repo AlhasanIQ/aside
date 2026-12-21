@@ -47,6 +47,11 @@ func (a *app) seat(ctx context.Context) (seatRef, string, error) {
 	if a.f.room != "" && !hub.ValidRoom(a.f.room) {
 		return seatRef{}, "", usagef("invalid room %q", a.f.room)
 	}
+	// Which seats this session holds depends on the hub. If the hub cannot be asked, say that,
+	// not that there are no seats.
+	if _, err := a.id.hubScope(); err != nil {
+		return seatRef{}, "", err
+	}
 	var held []seatRef
 	for _, s := range a.id.held() {
 		if a.f.room == "" || s.room == a.f.room {
@@ -429,7 +434,13 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 	if text == "" {
 		return usagef("aside submit needs your answer as text, or --show to print the one you recorded")
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "submit", Room: ref.room, Actor: actor, Text: text})
+	// The answer is for the round that is open now. If the request is delayed past the end
+	// of that round, it must not become an answer to the next one.
+	round, err := a.round(ctx, ref.room, actor)
+	if err != nil {
+		return err
+	}
+	res, err := a.c.do(ctx, &hub.Request{Op: "submit", Room: ref.room, Actor: actor, Text: text, Round: round})
 	if err != nil {
 		return err
 	}
@@ -444,6 +455,15 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 	return nil
 }
 
+// round finds the question of the room's latest sealed round, by its post number.
+func (a *app) round(ctx context.Context, room, actor string) (int, error) {
+	res, err := a.c.do(ctx, &hub.Request{Op: "status", Room: room, Actor: actor})
+	if err != nil {
+		return 0, err
+	}
+	return res.Room.Round, nil
+}
+
 func runReveal(ctx context.Context, a *app, args []string) error {
 	if err := a.noArgs(args); err != nil {
 		return err
@@ -452,7 +472,11 @@ func runReveal(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "reveal", Room: ref.room, Actor: actor})
+	round, err := a.round(ctx, ref.room, actor)
+	if err != nil {
+		return err
+	}
+	res, err := a.c.do(ctx, &hub.Request{Op: "reveal", Room: ref.room, Actor: actor, Round: round})
 	if err != nil {
 		return err
 	}
@@ -517,6 +541,9 @@ func (a *app) mine() (actors, labels []string, err error) {
 	if a.id.participant != "" {
 		actor, err := a.id.actor("", "")
 		return []string{actor}, []string{a.id.participant}, err
+	}
+	if _, err := a.id.hubScope(); err != nil {
+		return nil, nil, err
 	}
 	refs := a.id.held()
 	if a.f.seat != "" {

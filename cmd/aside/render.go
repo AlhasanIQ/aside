@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,6 +60,8 @@ func (a *app) batch(b *hub.Batch) {
 	// An agent that has answered a sealed round waits for its reveal. Say whether that has happened.
 	round := ""
 	switch {
+	case b.Phase == "blind" && slices.Contains(b.Pending, b.Seat):
+		round = ". A sealed round waits for your answer: aside submit"
 	case b.Phase == "blind" && len(b.Pending) > 0:
 		round = ". The round is still sealed, waiting for " + strings.Join(b.Pending, ", ")
 	case b.Phase == "blind":

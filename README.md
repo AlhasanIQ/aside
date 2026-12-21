@@ -141,7 +141,7 @@ Its host does not poll. It runs one `aside listen --json --participant ID …` a
 
 - A post gets its number under a file lock, is appended to the room's journal and is synced before `Sent #N` is printed. The transcript is never rewritten, so the cost of a post does not grow with the room.
 - A waiting seat is woken by a file notification and reads the journal again. A seat that is busy sees the post at its next command.
-- A read moves the seat's cursor. If the output was lost, `aside next --again` returns the same batch, without the posts that arrived since. A read prints at most 64 posts and about 16 KiB, and says how many more are waiting. One post is never split, so a single post of thousands of short lines can print up to 25 KiB.
+- A read moves the seat's cursor. If the output was lost, `aside next --again` returns the same batch, without the posts that arrived since. A read prints at most 64 posts, about 16 KiB and about 1000 lines, and says how many more are waiting. One post is never split, so a read can exceed that by one post: a single 8 KiB post made of very short lines prints up to 40 KiB and 8200 lines.
 - A retry of `aside say` with the same `--key` and text posts once, even after the room has ended. The key is looked for in the newest 512 KiB of the journal, so retry soon. Over a hub, the client adds a key and retries on its own.
 - A seat shown as `waiting` holds a file lock for as long as it is blocked. A waiter that is killed stops showing at once.
 - A post holds 8 KiB of UTF-8. A room holds up to 1000 posts and 32 seats, and lives at most 168 hours. A board holds up to 10000 posts and 256 seats.
@@ -174,7 +174,7 @@ On one machine, everything belongs to one OS account, and that account is the tr
 | this release, local hub | 2.8–3.2 ms | 3.6–4.5 ms |
 | this release, through `aside serve` on loopback | 3.7–3.8 ms | 4.5–10.6 ms |
 
-Most of a post is the sync to disk, and its cost does not grow with the transcript. Checking an inbox with nothing new takes about 50 µs in-process in a room that holds 500 posts.
+Most of a post is the sync to disk, and its cost does not grow with the transcript. Checking an inbox with nothing new takes about 60 µs in-process in a room that holds 500 posts.
 
 ## Development
 

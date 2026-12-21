@@ -132,6 +132,8 @@ var (
 	hubSlice = 50 * time.Second
 	// netAllowance is how long a request may spend on the network on top of that.
 	netAllowance = 30 * time.Second
+	// firstBackoff is the pause before the first retry of a request that failed.
+	firstBackoff = 200 * time.Millisecond
 )
 
 // hubIDPath is where the identity of the hub at an address is remembered.
@@ -249,7 +251,7 @@ func (r *remote) do(ctx context.Context, q *hub.Request) (*hub.Response, error) 
 	}
 	wait := time.Duration(q.WaitMS) * time.Millisecond
 	end := time.Now().Add(wait)
-	backoff := 200 * time.Millisecond
+	backoff := firstBackoff
 	for attempt := 1; ; attempt++ {
 		if wait > 0 {
 			q.WaitMS = max(time.Until(end).Milliseconds(), 1)
@@ -268,7 +270,7 @@ func (r *remote) do(ctx context.Context, q *hub.Request) (*hub.Response, error) 
 				}
 				return res, nil
 			}
-			attempt, backoff = 0, 200*time.Millisecond
+			attempt, backoff = 0, firstBackoff
 			continue
 		case !retryable(err):
 			return nil, err

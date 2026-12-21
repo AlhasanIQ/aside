@@ -35,7 +35,7 @@ The state directory is `ASIDE_HOME`, by default `~/.local/state/aside`.
 - **Seat credentials** decide who may act as a seat. Each client machine has a key in its state directory, created on first use. A seat's credential is an HMAC of the hub's identity and `ROOM/NAME` under that key. The hub stores only a hash of it. A client that does not have the key cannot post as the seat, read its private posts, move its cursor or read its sealed answer.
 - **Sealed answers** are stored on the hub and returned only to their author until the round is revealed.
 - **Transport.** Without `--tls-cert`, traffic is plain HTTP. Use a private network (WireGuard, Tailscale, a VPC) or terminate TLS in a proxy. `aside connect` warns about a plain address that is not loopback.
-- **One hub cannot use another's credentials.** A hub has a random identity, created on first use and kept in its state directory. A client learns it on `aside connect`, or on first use of an address given in `ASIDE_URL`, and mixes it into every credential. Seats taken on one hub are remembered for that hub only. If a different hub takes over an address, run `aside connect` again.
+- **One hub cannot use what another receives.** A hub has a random identity, created on first use and kept in the `id` file of its state directory. A client learns it on `aside connect`, or on first use of an address given in `ASIDE_URL`, and mixes it into every credential. Seats taken on one hub are remembered for that hub only. This relies on each hub reporting its own identity: a hub restored from a copy of another's state directory shares its identity, so delete `id` on the copy if the two are to be independent (the seats taken on the copy stop working). If a different hub takes over an address, run `aside connect` again.
 - **The hub's own account** can read everything in the state directory. Run it under an account you trust with every transcript.
 - To let the same participant act from two machines, copy one machine's `key` file to the other, or set `ASIDE_KEY` to the same value on both.
 
@@ -90,9 +90,9 @@ $ASIDE_HOME/
 ```
 
 - **Durability.** A post is appended and synced before it is acknowledged. A crash can leave a torn last line, which was never acknowledged; the next writer removes it. A change to a room that also publishes events (a join, a reveal, a close) saves `room.json` first, with those events recorded in it, and appends them second. Whoever next uses the room finishes an append that a crash cut short.
-- **Backup.** Stop the hub, copy the directory, start the hub; or take a file-system snapshot, which is a single point in time. A plain copy of a running hub can catch a room between two of its files. If `room.json` is the newer one, the room repairs itself on first use. If the journal is the newer one, a seat that joined or an answer that was recorded in between is missing from the room, so do not rely on such a copy.
+- **Backup.** Stop the hub, copy the directory, start the hub; or take a file-system snapshot, which is a single point in time. A plain copy of a running hub is not a consistent backup: it can catch a room between its metadata and its journal, and a room restored from two different moments can be missing a seat, an answer or the posts of a reveal.
 - **Retention.** The daemon prunes hourly. `aside prune --older 168h` does the same for a directory no daemon serves. A room that cannot be read (a damaged file, a permission error, a newer release) is never pruned: the daemon logs it and `aside prune` lists it. A board is pruned only after it is closed.
-- **Capacity.** A room of 1000 full posts is 8 MB of text and at most about twice that on disk, because quotes, backslashes and line breaks are escaped. A board keeps between its limit and twice its limit in posts; joins and other events that are not posts do not count. Every waiting request and stream holds a goroutine, a connection and a file lock, and a stream that follows participants holds one more open file for each of them. Together they count toward a limit of 4096, and a request over the limit is answered `unavailable`. All of them share one file watcher and one watch per room. A client that stops reading a stream is dropped after 30 s.
+- **Capacity.** A room of 1000 full posts is 8 MB of text and at most about twice that on disk, because quotes, backslashes and line breaks are escaped. A board keeps between its limit and twice its limit in posts; joins and other events that are not posts do not count, and the question of a sealed round is kept until that round ends. Every waiting request and stream holds a goroutine, a connection and a file lock, and a stream that follows participants holds one more open file for each of them. Together they count toward a limit of 4096, and a request over the limit is answered `unavailable`. All of them share one file watcher and one watch per room. A client that stops reading a stream is dropped after 30 s.
 
 ## Checklist before exposing a hub
 
@@ -119,20 +119,28 @@ The body is a flat object. `op` selects the operation and `actor` is the caller'
 | --- | --- | --- |
 | `ping` | | `version`, `hub` (the hub's identity) |
 | `open` | `text`, `name`, `about`, `via`, `limit`, `ttl_ms`, `peers`, `room` (a chosen ID) or `board` | `room` |
-| `join` | `room`, `name`, `about`, `via`, `observer`, `nonce`, `resume` | `room`, `inbox`; or `room`, `resumed` when the caller came back to its seat with `resume`. A seat that exists is refused with `conflict` without `resume`, except on a board and for a retry with the same `nonce` |
+| `join` | `room`, `name`, `about`, `via`, `observer`, `nonce`, `resume` | `room`, `inbox`; or `room`, `resumed` when the caller came back to its seat with `resume`. A seat that exists is refused with `conflict` without `resume`, except on a board and for a retry with the `nonce` of the join that created it |
 | `post` | `room`, `kind` (`say`, `ready`, `done`), `text`, `to`, `private`, `reply_to`, `key` | `sent` |
 | `read` | `room`, `wait_ms`, `hold`, `direct`, `again`, `nonce` | `inbox` |
 | `round` | `room`, `text`, `to`, `key` | `room` |
-| `submit` | `room`, `text`, `key`, or `show` | `room`, or `text` |
-| `reveal` | `room`, `key` | `room` |
+| `submit` | `room`, `text`, `round`, `key`, or `show` | `room`, or `text` |
+| `reveal` | `room`, `round`, `key` | `room` |
 | `close`, `status` | `room` | `room` |
 | `history` | `room`, `after`, `last`, `thread` | `events`, and `more` when over 1000 were left out |
 | `seats` | `actors` (at most 256), `labels`, `unread`, `wait_ms` | `seats` |
-| `boards` | | `rooms`, each with a `seats` count and no members |
+| `boards` | | `rooms`, each with a `seats` count and an empty `members` list |
 | `watch` (stream) | `room`, `after` | events |
 | `listen` (stream) | `actors`, `labels` | seats |
 
-A `read` or `seats` request with a `wait_ms` above 50 s is answered after 50 s with `inbox.status` `waiting` (or an empty `seats`), and the client asks again with the time it has left. A `read` repeated with the same `nonce` returns the same batch, which makes a lost answer safe to retry; the last four batches of a seat can be repeated this way, and `again` repeats the latest. A `post` repeated with the same `key` and content returns the stored post. A `round`, `submit` or `reveal` repeated with its `key` is applied once: the repeat succeeds and changes nothing, even if another round has begun since. A `submit` is refused with `conflict` until the seat has read the round's question.
+A `read` or `seats` request with a `wait_ms` above 50 s is answered after 50 s with `inbox.status` `waiting` (or an empty `seats`), and the client asks again with the time it has left. These fields make a request safe to send again when its answer was lost, which the CLI does on its own:
+
+- A `read` repeated with the same `nonce` returns the same batch. The last four batches of a seat can be repeated this way, and `again` repeats the latest. `again` on a seat that has read nothing is `invalid`, and a batch whose posts a board no longer keeps is `gone`.
+- A `post` repeated with the same `key` and content returns the stored post.
+- A `round`, `submit` or `reveal` repeated by the same seat with its `key` is applied once: the repeat succeeds and changes nothing. The room remembers the last 32 such keys.
+- `submit` and `reveal` also carry `round`, the post number of the question they are for, which `status` reports as `room.round`. A `submit` for a round that has ended is `gone`. A `reveal` for a round that has ended succeeds and changes nothing. So a request that arrives late never acts on a round that began after it was sent.
+- A `submit` is refused with `conflict` until the seat has read the round's question.
+
+None of this covers a person or an agent typing a command a second time: `aside reveal` reveals whichever round is open when it runs.
 
 `inbox` carries `phase: "blind"` and `pending` (the seats still to answer) while a sealed round is open, and `revealed: true` on the read that passes the publication of the seat's own answer. The `history` command of the CLI prints its events one JSON object per line.
 

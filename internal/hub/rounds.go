@@ -51,7 +51,7 @@ func (h *Hub) startRound(actor string, q *Request) (*View, error) {
 		if m == nil || actor != r.Owner {
 			return false, fail(Denied, "only the seat that opened %s can start a sealed round", r.ID)
 		}
-		if r.applied(q.Key) {
+		if r.applied(actor, "round", q.Key) {
 			return false, nil // a retry of the request that started the round
 		}
 		if r.Round != nil && r.Round.Open {
@@ -116,19 +116,25 @@ func (h *Hub) submit(actor string, q *Request) (*View, error) {
 		if m == nil {
 			return false, fail(Denied, "no seat in %s for this caller; join with: aside join %s NAME", r.ID, r.ID)
 		}
-		if r.applied(q.Key) {
+		if r.applied(actor, "submit", q.Key) {
 			return false, nil // a retry of a request that was recorded, even if a later round has begun
 		}
 		rd := r.Round
 		if rd == nil {
 			return false, fail(Invalid, "%s has no sealed round; post with aside say", r.ID)
 		}
+		if q.Round != 0 && q.Round != rd.Seq {
+			if rd.Open {
+				return false, fail(Gone, "the sealed round at #%d has ended, and another began at #%d: read its question with aside next", q.Round, rd.Seq)
+			}
+			return false, fail(Gone, "the sealed round at #%d has ended; post with aside say", q.Round)
+		}
 		if !slices.Contains(rd.Of, m.Name) {
 			return false, fail(Denied, "seat %s is not answering this round", m.Name)
 		}
 		if prior, ok := rd.Sealed[m.Name]; ok {
 			if prior == q.Text {
-				return false, nil // a retry of the recorded answer
+				return q.Key != "", nil // a retry of the recorded answer; its key is remembered too
 			}
 			return false, fail(Conflict, "your answer is already recorded and cannot change; read it with aside submit --show")
 		}
@@ -164,10 +170,13 @@ func (h *Hub) forceReveal(actor string, q *Request) (*View, error) {
 		if r.member(actor) == nil || actor != r.Owner {
 			return false, fail(Denied, "only the seat that opened %s can reveal a round early", r.ID)
 		}
-		if r.applied(q.Key) {
-			return false, nil // a retry of a reveal that was made; a round begun since stays sealed
+		if r.applied(actor, "reveal", q.Key) {
+			return false, nil // a retry of a reveal that was made
 		}
-		if r.Round == nil || !r.Round.Open {
+		if q.Round != 0 && r.Round != nil && q.Round < r.Round.Seq {
+			return false, nil // the round this was for is over; the one begun since stays sealed
+		}
+		if r.Round == nil || !r.Round.Open || (q.Round != 0 && q.Round != r.Round.Seq) {
 			return false, fail(Invalid, "%s has no sealed round to reveal", r.ID)
 		}
 		if r.active() != nil {

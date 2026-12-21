@@ -46,41 +46,70 @@ func chatTerminal(plain io.Writer) (io.Writer, func() (string, error), func(), e
 }
 
 func runChat(ctx context.Context, a *app, args []string) error {
-	if a.f.json || len(args) > 1 || (a.f.room != "" && !a.f.roomEnv && len(args) > 0) {
+	if a.f.json || len(args) > 1 {
 		return usagef("usage: aside chat [--as NAME] [ROOM]; for a structured stream use aside watch --json")
 	}
-	ref := seatRef{room: a.f.room, name: a.f.as}
-	if len(args) == 1 {
-		// A room written on the command line is where this chat goes, whatever the environment says.
-		if !hub.ValidRoom(args[0]) {
-			return usagef("invalid room %q: a room is r- and 12 hex digits, a board is its name", args[0])
+	// Where the chat goes: what the command line says, then the environment, then the one
+	// seat this terminal already has. Two explicit selectors that disagree are a mistake.
+	var ref seatRef
+	explicit := false // the command line names an existing seat
+	pick := func(room, what string) error {
+		if !hub.ValidRoom(room) {
+			return usagef("invalid room %q: a room is r- and 12 hex digits, a board is its name", room)
 		}
-		ref.room = args[0]
+		if ref.room != "" && ref.room != room {
+			return usagef("%s is not in %s; name one room", what, ref.room)
+		}
+		ref.room = room
+		return nil
 	}
-	if a.f.seat != "" {
+	if a.f.seat != "" && !a.f.seatEnv {
 		seat, err := parseSeat(a.f.seat)
-		switch {
-		case err != nil:
+		if err != nil {
 			return err
-		case len(args) == 0 || seat.room == args[0]:
-			ref = seat
-		case !a.f.seatEnv:
-			return usagef("--seat %s is not a seat in %s", seat, args[0])
+		}
+		if a.f.as != "" && !strings.EqualFold(a.f.as, seat.name) {
+			return usagef("--as %s and --seat %s name different seats", a.f.as, seat)
+		}
+		ref, explicit = seat, true
+	}
+	if len(args) == 1 {
+		if err := pick(args[0], "the room "+args[0]); err != nil {
+			return err
 		}
 	}
-	if ref.room == "" || ref.name == "" {
-		// Come back to the seat this terminal already has, if there is exactly one.
-		held := a.id.held()
-		if ref.room != "" {
-			held = nil
-			for _, s := range a.id.held() {
-				if s.room == ref.room {
-					held = append(held, s)
-				}
+	if a.f.room != "" && !a.f.roomEnv {
+		if err := pick(a.f.room, "--room "+a.f.room); err != nil {
+			return err
+		}
+	}
+	if ref.name == "" {
+		ref.name = a.f.as
+	}
+	if a.f.seatEnv {
+		// ASIDE_SEAT is a default: it supplies the room, and the name unless --as gave one.
+		if seat, err := parseSeat(a.f.seat); err != nil {
+			return err
+		} else if ref.room == "" || ref.room == seat.room {
+			if ref.room = seat.room; ref.name == "" {
+				ref.name = seat.name
 			}
 		}
-		if len(held) == 1 && ref.name == "" {
-			ref = held[0]
+	}
+	if ref.room == "" && a.f.roomEnv {
+		ref.room = a.f.room
+	}
+	held := false
+	if ref.name == "" {
+		// Come back to the seat this terminal already has there, if there is exactly one.
+		var seats []seatRef
+		for _, s := range a.id.held() {
+			if ref.room == "" || s.room == ref.room {
+				seats = append(seats, s)
+			}
+		}
+		if len(seats) == 1 {
+			ref, held = seats[0], true
 		}
 	}
 	if ref.name == "" {
@@ -89,14 +118,20 @@ func runChat(ctx context.Context, a *app, args []string) error {
 	if !hub.ValidRoom(ref.room) {
 		return usagef("usage: aside chat [--as NAME] ROOM")
 	}
+	for _, s := range a.id.held() {
+		held = held || (s.room == ref.room && strings.EqualFold(s.name, ref.name))
+	}
 	actor, err := a.id.actor(ref.room, ref.name)
 	if err != nil {
 		return err
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "join", Room: ref.room, Name: ref.name, Via: a.id.via, Actor: actor, Observer: true})
+	// A seat this terminal took, one named with --seat and a participant's are come back to.
+	res, err := a.c.do(ctx, &hub.Request{Op: "join", Room: ref.room, Name: ref.name, Via: a.id.via, Actor: actor, Observer: true,
+		Resume: held || explicit || a.id.participant != ""})
 	if err != nil {
 		return err
 	}
+	ref.name = res.Room.Seat
 	a.id.remember(ref)
 	w, read, restore, err := chatTerminal(a.out)
 	if err != nil {

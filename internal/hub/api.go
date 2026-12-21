@@ -190,8 +190,17 @@ func (h *Hub) Prune(retain time.Duration) (removed int, unreadable []string, err
 		if !ValidRoom(e.Name()) {
 			continue
 		}
+		// Taking the lock can create its file, which makes the directory look new: note its age first.
+		var age time.Duration
+		if st, serr := os.Stat(h.dir(e.Name())); serr == nil {
+			age = time.Since(st.ModTime())
+		}
 		unlock, err := h.lock(e.Name())
 		if err != nil {
+			var gone *Error
+			if !errors.As(err, &gone) || gone.Code != NotFound {
+				unreadable = append(unreadable, e.Name())
+			}
 			continue
 		}
 		r, err := h.load(e.Name())
@@ -200,16 +209,19 @@ func (h *Hub) Prune(retain time.Duration) (removed int, unreadable []string, err
 		switch {
 		case errors.As(err, &missing) && missing.Code == NotFound:
 			// A directory without room.json is an open that never finished, or one still in
-			// progress: leave it a minute before treating it as abandoned.
-			if st, serr := os.Stat(h.dir(e.Name())); serr == nil && time.Since(st.ModTime()) > time.Minute {
-				ended = st.ModTime()
+			// progress: leave it a minute before treating it as abandoned. One that has a
+			// journal is a room that lost its metadata, which a person may be able to restore.
+			if _, lerr := os.Stat(h.file(e.Name(), "log")); lerr == nil {
+				unreadable = append(unreadable, e.Name())
+			} else if age > time.Minute {
+				ended = time.Now().Add(-age)
 			}
 		case err != nil:
 			// Only a room that is positively one of release 0.2's is removed unread, once the
 			// lifetime it recorded has passed. A damaged file, a failed read or a room from a
 			// newer release may be a live board: it stays.
 			data, rerr := os.ReadFile(h.file(e.Name(), "room.json"))
-			if format, expires, perr := formatOf(data); rerr == nil && perr == nil && format == 0 && roomID.MatchString(e.Name()) && !expires.IsZero() {
+			if expires, ok := legacy(data, e.Name()); rerr == nil && ok && roomID.MatchString(e.Name()) {
 				ended = expires
 			} else {
 				unreadable = append(unreadable, e.Name())

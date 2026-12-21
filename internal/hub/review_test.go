@@ -1,11 +1,13 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -58,6 +60,37 @@ func TestRepeatedRoundRequestsStayInTheirRound(t *testing.T) {
 		t.Fatalf("published answers: %q", got)
 	}
 	refuse(t, h, Invalid, Request{Op: "reveal", Actor: who("host"), Room: room, Key: "bad\nkey"})
+
+	// A request also names the question it is for, so it stays in its round however late it
+	// arrives and whatever happened to its key. Q1 was post #4 and Q2 is post #6.
+	if v := do(t, h, Request{Op: "reveal", Actor: who("host"), Room: room, Round: 4, Key: "never seen"}).Room; v.Phase != "blind" || v.Round != 6 {
+		t.Fatalf("a reveal for the first round acted on the second: %+v", v)
+	}
+	read(t, h, room, "carol")
+	refuse(t, h, Gone, Request{Op: "submit", Actor: who("carol"), Room: room, Text: "late for Q1", Round: 4})
+	if v := do(t, h, Request{Op: "submit", Actor: who("carol"), Room: room, Text: "A2", Round: 6}).Room; v.Phase != "discussion" {
+		t.Fatalf("an answer for the open round: %+v", v)
+	}
+}
+
+// A retry key belongs to the seat that used it, and a key that arrives with an answer already recorded is kept.
+func TestRetryKeysBelongToTheirSeat(t *testing.T) {
+	h, room := debate(t)
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: room, Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: room, Name: "b"})
+	do(t, h, Request{Op: "join", Actor: who("c"), Room: room, Name: "c", Observer: true})
+	do(t, h, Request{Op: "submit", Actor: who("a"), Room: room, Text: "A", Key: "first"})
+	again := Request{Op: "submit", Actor: who("a"), Room: room, Text: "A", Key: "second"}
+	do(t, h, again)
+	// b happens to use the same key as a: its answer is its own.
+	if v := do(t, h, Request{Op: "submit", Actor: who("b"), Room: room, Text: "B", Key: "first"}).Room; v.Phase != "discussion" {
+		t.Fatalf("a key used by another seat swallowed an answer: %+v", v)
+	}
+	do(t, h, Request{Op: "round", Actor: who("host"), Room: room, Text: "Q2", To: []string{"a", "b"}})
+	read(t, h, room, "a")
+	if v := do(t, h, again).Room; len(v.Pending) != 2 {
+		t.Fatalf("a repeated request with its second key answered the next round: %+v", v)
+	}
 }
 
 // The two rooms below were written by the 0.2.0 binary: one open with a post, one closed.
@@ -196,7 +229,7 @@ func TestACutCommitIsFinished(t *testing.T) {
 		t.Fatalf("the cut commit left no record: %+v %v", r, err)
 	}
 	hd, _ := h2.head(room2)
-	if err = h2.append(room2, &hd, 0, []*Event{&r.Pending.Events[0]}); err != nil {
+	if err = h2.append(r, &hd, []*Event{&r.Pending.Events[0]}); err != nil {
 		t.Fatal(err)
 	}
 	if got := kinds(t, h2, room2, "answer"); strings.Join(got, ",") != "A,B" {
@@ -405,4 +438,252 @@ func TestTheHubHasOneIdentityAndBoundsItsWaiters(t *testing.T) {
 		t.Fatal("a released slot was not reusable")
 	}
 	_ = http.StatusOK
+}
+
+// Second round of the review.
+
+func TestPruneKeepsARoomThatLostItsMetadata(t *testing.T) {
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "notes", Text: "a board"})
+	say(t, h, "notes", "p", "a note")
+	os.Remove(h.file("notes", "room.json"))
+	strange := "r-00000000000a"
+	os.MkdirAll(h.dir(strange), 0o700)
+	// Not what 0.2 wrote: it names another room and has no transcript.
+	os.WriteFile(h.file(strange, "room.json"), []byte(`{"room":"another","expires":"2000-01-01T00:00:00Z"}`), 0o600)
+	empty := "r-00000000000b"
+	os.MkdirAll(h.dir(empty), 0o700)
+	long := time.Now().Add(-time.Hour)
+	for _, id := range []string{"notes", strange, empty} {
+		os.Chtimes(h.dir(id), long, long)
+	}
+	n, unreadable, err := h.Prune(0)
+	slices.Sort(unreadable)
+	if err != nil || n != 1 || !slices.Equal(unreadable, []string{"notes", strange}) {
+		t.Fatalf("removed %d, unreadable %v, %v", n, unreadable, err)
+	}
+	if _, err := os.Stat(h.file("notes", "log")); err != nil {
+		t.Fatal("a journal without its metadata was deleted")
+	}
+	if _, err := os.Stat(h.dir(empty)); err == nil {
+		t.Fatal("an open that never finished was kept")
+	}
+}
+
+// A summary left over from before a commit must not make its recovery append events twice.
+func TestRecoveryCountsTheJournalItself(t *testing.T) {
+	h, room := pair(t, 10)
+	done := Request{Op: "post", Actor: who("peer"), Room: room, Kind: "done", Text: "conclusion", Key: "k"}
+	h.cut = func() bool { return true }
+	h.Do(context.Background(), &done)
+	h.cut = nil
+	cutState, _ := os.ReadFile(h.file(room, "room.json"))
+	staleHead, _ := os.ReadFile(h.file(room, "head"))
+	do(t, h, Request{Op: "status", Room: room}) // finishes the commit
+	// The crash came later than it looked: the events are in the journal, but the room still
+	// names them as owed and the summary is the old one, made to match the journal's size.
+	var hd head
+	json.Unmarshal(staleHead, &hd)
+	st, _ := os.Stat(h.file(room, "log"))
+	hd.Size = st.Size()
+	data, _ := json.Marshal(hd)
+	os.WriteFile(h.file(room, "head"), data, 0o600)
+	os.WriteFile(h.file(room, "room.json"), cutState, 0o600)
+	do(t, h, Request{Op: "status", Room: room})
+	if got := kinds(t, h, room, "done"); len(got) != 1 {
+		t.Fatalf("recovery appended the conclusion again: %q", got)
+	}
+}
+
+// A read reports the round as it stands with the posts it returns, even if it was
+// held up while the round was revealed.
+func TestAReadDoesNotMixAnOldRoundStateWithNewPosts(t *testing.T) {
+	h, room := debate(t)
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: room, Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: room, Name: "b"})
+	do(t, h, Request{Op: "submit", Actor: who("a"), Room: room, Text: "A"})
+	unlock := h.seatLock(room, "a")
+	got := make(chan *Batch, 1)
+	go func() {
+		res, err := h.Do(context.Background(), &Request{Op: "read", Actor: who("a"), Room: room, Nonce: "rev"})
+		if err != nil {
+			t.Error(err)
+		}
+		got <- res.Inbox
+	}()
+	time.Sleep(100 * time.Millisecond) // the read has loaded the room and waits for the seat
+	do(t, h, Request{Op: "reveal", Actor: who("host"), Room: room})
+	unlock()
+	b := <-got
+	if b.Phase != "" || !b.Revealed || b.Status != "messages" {
+		t.Fatalf("a read that passed the reveal: %+v", b)
+	}
+	// The read that told the seat can be repeated, by its nonce and with --again.
+	for _, q := range []Request{{Nonce: "rev"}, {Again: true}} {
+		q.Op, q.Actor, q.Room = "read", who("a"), room
+		if b = do(t, h, q).Inbox; !b.Revealed || b.Status != "messages" {
+			t.Fatalf("the reveal could not be read again: %+v", b)
+		}
+	}
+}
+
+func TestABoardKeepsTheQuestionOfAnOpenRound(t *testing.T) {
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "votes", Text: "decisions", Limit: 10})
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: "votes", Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: "votes", Name: "b"})
+	read(t, h, "votes", "a")
+	do(t, h, Request{Op: "round", Actor: who("p"), Room: "votes", Text: "the question", To: []string{"a", "b"}})
+	for i := 1; i <= 45; i++ {
+		say(t, h, "votes", "p", fmt.Sprintf("update %d", i))
+	}
+	if got := kinds(t, h, "votes", "round"); len(got) != 1 {
+		t.Fatalf("the open round's question was rotated away: %q", got)
+	}
+	if b := read(t, h, "votes", "a"); len(b.Events) == 0 || b.Events[0].Kind != "round" {
+		t.Fatalf("a seat in the round was not shown its question first: %+v", b.Events)
+	}
+	// Once the round is over the question is an ordinary post again.
+	do(t, h, Request{Op: "reveal", Actor: who("p"), Room: "votes"})
+	for i := 46; i <= 80; i++ {
+		say(t, h, "votes", "p", fmt.Sprintf("update %d", i))
+	}
+	if got := kinds(t, h, "votes", "round"); len(got) != 0 {
+		t.Fatalf("a finished round's question is kept for ever: %q", got)
+	}
+}
+
+func TestNothingToRepeatIsSaidPlainly(t *testing.T) {
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "log", Text: "notes", Limit: 10})
+	do(t, h, Request{Op: "join", Actor: who("w"), Room: "log", Name: "w"})
+	say(t, h, "log", "w", "hello")
+	// A first read asked for with --again has nothing to repeat, and must not consume what is unread.
+	refuse(t, h, Invalid, Request{Op: "read", Actor: who("p"), Room: "log", Again: true})
+	if b := read(t, h, "log", "p"); texts(b.Events) != "hello" {
+		t.Fatalf("a refused --again consumed the inbox: %+v", b)
+	}
+	for i := 1; i <= 25; i++ {
+		say(t, h, "log", "w", fmt.Sprintf("note %d", i))
+	}
+	refuse(t, h, Gone, Request{Op: "read", Actor: who("p"), Room: "log", Again: true})
+	// Repeating an older batch counts as unread only what the seat has not read since.
+	h2, room := pair(t, 30)
+	say(t, h2, room, "host", "one")
+	do(t, h2, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "n1"})
+	say(t, h2, room, "host", "two")
+	do(t, h2, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "n2"})
+	say(t, h2, room, "host", "three")
+	if b := do(t, h2, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "n1"}).Inbox; texts(b.Events) != "one" || b.More != 1 {
+		t.Fatalf("an older batch repeated: %+v", b)
+	}
+}
+
+func TestAJoinCutBeforeItsCatchUpCanBeRetried(t *testing.T) {
+	h := newHub(t)
+	room := do(t, h, Request{Op: "open", Actor: who("host"), Text: "goal"}).Room.Room
+	say(t, h, room, "host", "before you joined")
+	join := Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer", Nonce: "j1"}
+	do(t, h, join)
+	os.Remove(h.file(room, "cur.peer")) // the seat was created, and the process died before its first read
+	res := do(t, h, join)
+	if res.Resumed || res.Inbox == nil || texts(res.Inbox.Events) != "before you joined" {
+		t.Fatalf("the retried join: %+v", res)
+	}
+	// The nonce of a read is not the nonce of the join.
+	do(t, h, Request{Op: "read", Actor: who("peer"), Room: room, Nonce: "r1"})
+	refuse(t, h, Conflict, Request{Op: "join", Actor: who("peer"), Room: room, Name: "peer", Nonce: "r1"})
+}
+
+func TestSeatListsFinishACutCommit(t *testing.T) {
+	h, room := debate(t)
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: room, Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: room, Name: "b"})
+	read(t, h, room, "host")
+	do(t, h, Request{Op: "submit", Actor: who("a"), Room: room, Text: "A"})
+	h.cut = func() bool { return true }
+	h.Do(context.Background(), &Request{Op: "submit", Actor: who("b"), Room: room, Text: "B"})
+	h.cut = nil
+	list := do(t, h, Request{Op: "seats", Actors: []string{who("host")}, Unread: true}).Seats
+	if len(list) != 1 || list[0].Unread != 2 {
+		t.Fatalf("a host that only lists its seats never learns of the answers: %+v", list)
+	}
+}
+
+func TestABatchIsBoundedAsPrinted(t *testing.T) {
+	h, room := pair(t, 200)
+	var names []string
+	for i := range 26 {
+		name := fmt.Sprintf("%s%02d", strings.Repeat("n", 30), i)
+		names = append(names, name)
+		do(t, h, Request{Op: "join", Actor: who(name), Room: room, Name: name})
+	}
+	read(t, h, room, "peer")
+	for range 64 {
+		do(t, h, Request{Op: "post", Actor: who("host"), Room: room, Text: "x", To: names})
+	}
+	b := read(t, h, room, "peer")
+	printed := 0
+	for _, e := range b.Events {
+		printed += len(e.Text) + len(e.From) + 16
+		for _, to := range e.To {
+			printed += len(to) + 1
+		}
+	}
+	if printed > batchBytes || b.More == 0 {
+		t.Fatalf("one read of heavily addressed posts prints %d bytes in %d posts, %d more", printed, len(b.Events), b.More)
+	}
+	// Many short lines are bounded too.
+	h2, room2 := pair(t, 20)
+	for range 3 {
+		say(t, h2, room2, "host", strings.Repeat("l\n", 600)+"end")
+	}
+	if b = read(t, h2, room2, "peer"); len(b.Events) != 1 || b.More != 2 {
+		t.Fatalf("three posts of 601 lines in one read: %d posts, %d more", len(b.Events), b.More)
+	}
+}
+
+func TestANewBoardSeatStartsWithPostsNotJoins(t *testing.T) {
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "team", Text: "notes"})
+	say(t, h, "team", "p", "the one note")
+	for i := 1; i <= 30; i++ {
+		name := fmt.Sprintf("s%d", i)
+		do(t, h, Request{Op: "join", Actor: who(name), Room: "team", Name: name})
+	}
+	if b := do(t, h, Request{Op: "join", Actor: who("new"), Room: "team", Name: "new"}).Inbox; texts(b.Events) != "the one note" {
+		t.Fatalf("a new seat after thirty joins was shown %q", texts(b.Events))
+	}
+}
+
+// An idle stream outlives the time allowed for one write.
+func TestAnIdleStreamIsNotCutByItsWriteDeadline(t *testing.T) {
+	window := writeWindow
+	writeWindow = 80 * time.Millisecond
+	defer func() { writeWindow = window }()
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "live", Text: "a stream"})
+	srv := httptest.NewUnstartedServer((&Server{Hub: h, Slice: 10 * time.Second}).Handler())
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body, _ := json.Marshal(Request{Op: "watch", Room: "live"})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/stream", bytes.NewReader(body))
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	lines := bufio.NewReader(res.Body)
+	if _, err = lines.ReadString('\n'); err != nil { // the open event
+		t.Fatal(err)
+	}
+	time.Sleep(4 * writeWindow)
+	say(t, h, "live", "p", "after a quiet spell")
+	line, err := lines.ReadString('\n')
+	if err != nil || !strings.Contains(line, "after a quiet spell") {
+		t.Fatalf("the stream did not survive being idle (%s): %q %v", res.Proto, line, err)
+	}
 }

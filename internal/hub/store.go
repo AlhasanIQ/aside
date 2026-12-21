@@ -2,6 +2,8 @@ package hub
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,10 +64,13 @@ type pending struct {
 const keptKeys = 32
 
 // applied reports whether a retried round change was already made, and remembers a new one.
-func (r *room) applied(key string) bool {
+// A key belongs to the caller and the operation that used it.
+func (r *room) applied(actor, op, key string) bool {
 	if key == "" {
 		return false
 	}
+	sum := sha256.Sum256([]byte(actor + "\x00" + op + "\x00" + key))
+	key = hex.EncodeToString(sum[:12])
 	if slices.Contains(r.Keys, key) {
 		return true
 	}
@@ -82,6 +87,7 @@ type member struct {
 	Via    string    `json:"via,omitempty"`
 	Done   bool      `json:"done,omitempty"`
 	Joined time.Time `json:"joined"`
+	Nonce  string    `json:"nonce,omitempty"` // of the join that created the seat, so its retry is recognised
 }
 
 // round is a sealed round: each listed seat submits one answer that nobody else
@@ -180,9 +186,10 @@ type cursor struct {
 
 // mark is one delivered batch: the posts after From up to To.
 type mark struct {
-	Nonce string `json:"nonce,omitempty"`
-	From  pos    `json:"from"`
-	To    pos    `json:"to"`
+	Nonce    string `json:"nonce,omitempty"`
+	From     pos    `json:"from"`
+	To       pos    `json:"to"`
+	Revealed bool   `json:"revealed,omitempty"` // it passed the publication of the seat's own answer
 }
 
 const keptMarks = 4
@@ -206,14 +213,21 @@ func (c *cursor) remember(m mark) {
 func (h *Hub) dir(id string) string        { return filepath.Join(h.root, "rooms", id) }
 func (h *Hub) file(id, name string) string { return filepath.Join(h.root, "rooms", id, name) }
 
-func writeAtomic(path string, data []byte, durable bool) error {
+// How much of a replaced file must survive a power failure.
+const (
+	syncNone = iota // the old or the new content, or after a power failure neither
+	syncFile        // the old or the new content, whole
+	syncAll         // the new content
+)
+
+func writeAtomic(path string, data []byte, sync int) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".tmp-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil && durable {
+	if _, err = f.Write(data); err == nil && sync != syncNone {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
@@ -222,7 +236,7 @@ func writeAtomic(path string, data []byte, durable bool) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), path); err != nil || !durable {
+	if err = os.Rename(f.Name(), path); err != nil || sync != syncAll {
 		return err
 	}
 	return syncDir(dir)
@@ -270,12 +284,21 @@ func (h *Hub) load(id string) (*room, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch format, _, err := formatOf(data); {
+	var probe struct {
+		Format int    `json:"format"`
+		Room   string `json:"room"`
+	}
+	switch err = json.Unmarshal(data, &probe); {
 	case err != nil:
 		return nil, fmt.Errorf("the metadata of %s is damaged: %w", id, err)
-	case format == 0:
+	case probe.Room != id:
+		return nil, fmt.Errorf("the metadata of %s is damaged: it describes %q", id, probe.Room)
+	case probe.Format == 0:
+		if _, ok := legacy(data, id); !ok {
+			return nil, fmt.Errorf("the metadata of %s is damaged: it has no format", id)
+		}
 		return nil, fail(Gone, "%s was written by release 0.2 of Aside, which this version does not read; it is left untouched and removed after it expires", id)
-	case format != roomFormat:
+	case probe.Format != roomFormat:
 		return nil, fail(Gone, "%s was written by a newer version of Aside; upgrade aside to use it", id)
 	}
 	var r room
@@ -285,18 +308,21 @@ func (h *Hub) load(id string) (*room, error) {
 	return &r, nil
 }
 
-// formatOf reads the format marker of a room's metadata. Format 0 is a room
-// written by release 0.2, and expires is when that room ends.
-func formatOf(data []byte) (format int, expires time.Time, err error) {
+// legacy reports whether data is what release 0.2 wrote for the room id, and when that room ends.
+// Release 0.2 kept the whole transcript in this file and wrote no format marker.
+func legacy(data []byte, id string) (expires time.Time, ok bool) {
 	var probe struct {
-		Format  int       `json:"format"`
-		Room    string    `json:"room"`
-		Expires time.Time `json:"expires"`
+		Format  *int            `json:"format"`
+		Room    string          `json:"room"`
+		Owner   string          `json:"owner"`
+		Expires time.Time       `json:"expires"`
+		Events  json.RawMessage `json:"events"`
 	}
-	if err = json.Unmarshal(data, &probe); err == nil && probe.Room == "" {
-		err = errors.New("it names no room")
+	if json.Unmarshal(data, &probe) != nil || probe.Format != nil || probe.Room != id || probe.Owner == "" ||
+		probe.Expires.IsZero() || len(probe.Events) == 0 || probe.Events[0] != '[' {
+		return time.Time{}, false
 	}
-	return probe.Format, probe.Expires, err
+	return probe.Expires, true
 }
 
 // settled loads a room for reading. A room whose last change was cut short is completed first.
@@ -309,13 +335,13 @@ func (h *Hub) settled(id string) (*room, error) {
 	return r, err
 }
 
-func (h *Hub) save(r *room, durable bool) error {
+func (h *Hub) save(r *room, sync int) error {
 	r.Format = roomFormat
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(h.file(r.ID, "room.json"), data, durable)
+	return writeAtomic(h.file(r.ID, "room.json"), data, sync)
 }
 
 // tx collects the events one change publishes. They get their sequence numbers
@@ -351,6 +377,10 @@ func (h *Hub) edit(id string, change func(r *room, hd *head, t *tx) (save bool, 
 		return nil, head{}, err
 	}
 	hd, err := h.head(id)
+	if err == nil && r.Pending != nil {
+		// A commit was cut short. What it still owes the journal is decided from the journal itself.
+		hd, err = h.rebuild(id)
+	}
 	if err != nil {
 		return nil, head{}, err
 	}
@@ -365,10 +395,10 @@ func (h *Hub) edit(id string, change func(r *room, hd *head, t *tx) (save bool, 
 	switch {
 	case len(t.events) == 0:
 		if save {
-			err = h.save(r, true)
+			err = h.save(r, syncAll)
 		}
 	case !save:
-		err = h.append(id, &hd, r.keep(), t.events)
+		err = h.append(r, &hd, t.events)
 	default:
 		err = h.commit(r, &hd, t.events)
 	}
@@ -382,18 +412,19 @@ func (h *Hub) commit(r *room, hd *head, events []*Event) error {
 	for i, e := range events {
 		r.Pending.Events[i] = *e
 	}
-	if err := h.save(r, true); err != nil {
+	if err := h.save(r, syncAll); err != nil {
 		return err
 	}
 	if h.cut != nil && h.cut() {
 		return errors.New("cut short by a test")
 	}
-	if err := h.append(r.ID, hd, r.keep(), events); err != nil {
+	if err := h.append(r, hd, events); err != nil {
 		return err
 	}
-	// Clearing the mark need not survive a crash: finish would find the events already appended.
+	// Clearing the mark need not survive a crash, as long as the file is whole either way:
+	// finish would find the events already appended.
 	r.Pending = nil
-	_ = h.save(r, false)
+	_ = h.save(r, syncFile)
 	return nil
 }
 
@@ -408,12 +439,12 @@ func (h *Hub) finish(r *room, hd *head) error {
 		for i := len(p.Events) - missing; i < len(p.Events); i++ {
 			events = append(events, &p.Events[i])
 		}
-		if err := h.append(r.ID, hd, r.keep(), events); err != nil {
+		if err := h.append(r, hd, events); err != nil {
 			return err
 		}
 	}
 	r.Pending = nil
-	return h.save(r, false)
+	return h.save(r, syncFile)
 }
 
 // head returns the log summary. Call it under the writer lock: a summary that
@@ -480,8 +511,9 @@ func encode(buf *bytes.Buffer, e *Event) error {
 }
 
 // append adds numbered events to the journal under the writer lock and returns once they are durable.
-// A board passes keep to bound its journal to between keep and 2*keep posts.
-func (h *Hub) append(id string, hd *head, keep int, events []*Event) error {
+// A board's journal is bounded to between its limit and twice its limit in posts.
+func (h *Hub) append(r *room, hd *head, events []*Event) error {
+	id, keep := r.ID, r.keep()
 	var buf bytes.Buffer
 	next := *hd
 	next.V = headVersion
@@ -516,7 +548,12 @@ func (h *Hub) append(id string, hd *head, keep int, events []*Event) error {
 	}
 	next.Size += int64(buf.Len())
 	if keep > 0 && next.Content > 2*keep {
-		if next, err = h.rotate(id, keep); err != nil {
+		// The question of an open sealed round stays until the round ends: its seats may not have read it.
+		pin := 0
+		if r.Round != nil && r.Round.Open {
+			pin = r.Round.Seq
+		}
+		if next, err = h.rotate(id, keep, pin); err != nil {
 			return err
 		}
 	}
@@ -527,7 +564,7 @@ func (h *Hub) append(id string, hd *head, keep int, events []*Event) error {
 // rotate rewrites a board's journal from its keep-th newest post on. Joins and other
 // events that are not posts do not count, so they cannot push notes out. Sequence
 // numbers never restart.
-func (h *Hub) rotate(id string, keep int) (head, error) {
+func (h *Hub) rotate(id string, keep, pin int) (head, error) {
 	path := h.file(id, "log")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -535,17 +572,22 @@ func (h *Hub) rotate(id string, keep int) (head, error) {
 	}
 	entries := parse(data, pos{})
 	from, posts := len(entries), 0
-	for i := len(entries) - 1; i >= 0 && posts < keep; i-- {
+	for i := len(entries) - 1; i >= 0 && (posts < keep || (pin > 0 && entries[i].Seq >= pin)); i-- {
 		if delivered(entries[i].Kind) {
 			posts++
 			from = i
 		}
 	}
+	// The summary describes the journal about to be replaced. Without it, a crash before the
+	// new one is written makes the next writer count the journal again.
+	if err = os.Remove(h.file(id, "head")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return head{}, err
+	}
 	var start int64
 	if from > 0 {
 		start = entries[from-1].end.Off
 	}
-	if err = writeAtomic(path, data[start:], true); err != nil {
+	if err = writeAtomic(path, data[start:], syncAll); err != nil {
 		return head{}, err
 	}
 	hd := summarize(entries[from:])
@@ -666,7 +708,7 @@ func (h *Hub) loadCursor(id, name string) cursor {
 // saveCursor is not synced: after a crash a seat reads a batch again, which is the safe direction.
 func (h *Hub) saveCursor(id, name string, c cursor) error {
 	data, _ := json.Marshal(c)
-	return writeAtomic(h.file(id, "cur."+name), data, false)
+	return writeAtomic(h.file(id, "cur."+name), data, syncNone)
 }
 
 // touch records activity for a seat that posted without reading.

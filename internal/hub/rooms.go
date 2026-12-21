@@ -136,7 +136,7 @@ func (h *Hub) join(actor string, q *Request) (v *View, resumed, retried bool, er
 			if m.Done && !r.Board {
 				return false, fail(Gone, "seat %s has finished in %s", m.Name, r.ID)
 			}
-			if cur := h.loadCursor(r.ID, m.Name); cur.find(q.Nonce) != nil {
+			if q.Nonce != "" && m.Nonce == q.Nonce {
 				retried = true
 				return false, nil
 			}
@@ -166,13 +166,24 @@ func (h *Hub) join(actor string, q *Request) (v *View, resumed, retried bool, er
 		if len(r.Members) >= r.seats() {
 			return false, fail(Limit, "%s is full (%d seats)", r.ID, r.seats())
 		}
-		r.Members = append(r.Members, member{ID: actor, Name: q.Name, About: q.About, Via: q.Via, Joined: time.Now().UTC()})
+		r.Members = append(r.Members, member{ID: actor, Name: q.Name, About: q.About, Via: q.Via, Joined: time.Now().UTC(), Nonce: q.Nonce})
 		if answering {
 			r.Round.Of = append(r.Round.Of, q.Name)
 		}
-		if r.Board && hd.Seq > boardCatchUp {
-			// A board can be long: a new seat starts with its recent posts, and history has the rest.
-			_ = h.saveCursor(r.ID, q.Name, cursor{Seen: pos{Seq: hd.Seq - boardCatchUp}})
+		if r.Board {
+			// A board can be long: a new seat starts with its newest posts, and history has the rest.
+			entries, err := h.readLog(r.ID, pos{})
+			if err != nil {
+				return false, err
+			}
+			for i, posts := len(entries)-1, 0; i > 0; i-- {
+				if delivered(entries[i].Kind) && !entries[i].Private {
+					if posts++; posts == boardCatchUp {
+						_ = h.saveCursor(r.ID, q.Name, cursor{Seen: entries[i-1].end})
+						break
+					}
+				}
+			}
 		}
 		t.add(&Event{From: q.Name, Kind: "join", Text: q.About})
 		return true, nil
@@ -366,14 +377,27 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 	defer h.seatLock(id, m.Name)()
 	cur := h.loadCursor(id, m.Name)
 	b := Batch{Room: id, Seat: m.Name, Status: "waiting", Events: []Event{}, Through: cur.Seen.Seq}
-	if r.phase() == "blind" {
-		b.Phase, b.Pending = "blind", r.pending()
+	// about describes the room as of the posts just read. A change saves the room before it
+	// appends, so a copy loaded after the journal is never older than what the journal showed.
+	about := func() (status string, err error) {
+		if r, err = h.settled(id); err != nil {
+			return "", err
+		}
+		if r.phase() == "blind" {
+			b.Phase, b.Pending = "blind", r.pending()
+		}
+		return r.status(time.Now()), nil
 	}
-	status := r.status(time.Now())
+	mine := func(e *entry) bool {
+		return e.From != m.Name && delivered(e.Kind) && visible(&e.Event, m.Name)
+	}
 	var again *mark
-	if o.again && len(cur.Last) > 0 {
+	switch {
+	case o.again && len(cur.Last) == 0:
+		return Batch{}, nil, fail(Invalid, "seat %s has not read anything in %s yet, so there is nothing to repeat: run aside next", m.Name, id)
+	case o.again:
 		again = &cur.Last[0]
-	} else if !o.again {
+	default:
 		again = cur.find(o.nonce)
 	}
 	if again != nil {
@@ -382,20 +406,25 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 		if err != nil {
 			return Batch{}, nil, err
 		}
+		if again.To.Seq > again.From.Seq && (len(entries) == 0 || entries[0].Seq > again.To.Seq) {
+			return Batch{}, nil, fail(Gone, "%s no longer keeps the posts of that read (#%d to #%d); aside history shows what it holds", id, again.From.Seq+1, again.To.Seq)
+		}
 		for i := range entries {
-			e := &entries[i]
-			if e.From == m.Name || !delivered(e.Kind) || !visible(&e.Event, m.Name) {
-				continue
-			}
-			if e.Seq <= again.To.Seq {
+			switch e := &entries[i]; {
+			case !mine(e):
+			case e.Seq <= again.To.Seq:
 				b.Events = append(b.Events, e.Event)
-			} else {
+			case e.Seq > cur.Seen.Seq:
 				b.More++
 			}
 		}
-		if status != "open" {
+		status, err := about()
+		if err != nil {
+			return Batch{}, nil, err
+		}
+		if b.Revealed = again.Revealed; status != "open" {
 			b.Status = status
-		} else if len(b.Events) > 0 {
+		} else if len(b.Events) > 0 || b.Revealed {
 			b.Status = "messages"
 		}
 		return b, r, nil
@@ -405,39 +434,49 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 	if err != nil {
 		return Batch{}, nil, err
 	}
-	through, size, wake, full, revealed := start, 0, false, false, false
+	through, size, lines, wake, full, revealed := start, 0, 0, false, false, false
 	for i := range entries {
 		e := &entries[i]
-		if e.From != m.Name && delivered(e.Kind) && visible(&e.Event, m.Name) {
-			// A batch is bounded as it is printed, where each continuation line is indented by four bytes.
-			cost := len(e.Text) + 4*strings.Count(e.Text, "\n")
-			if len(b.Events) > 0 && (size+cost > batchBytes || len(b.Events) == batchEvents) {
+		if mine(e) {
+			// A batch is bounded as it is printed: a header line for each post, and four
+			// bytes of indentation for each further line of its text.
+			n := 1 + strings.Count(e.Text, "\n")
+			cost := len(e.Text) + 4*(n-1) + 64 + len(e.From)
+			for _, to := range e.To {
+				cost += len(to) + 1
+			}
+			if len(b.Events) > 0 && (size+cost > batchBytes || lines+n > batchLines || len(b.Events) == batchEvents) {
 				full = true
 			}
 			if full {
 				b.More++
 			} else {
 				b.Events = append(b.Events, e.Event)
-				size += cost
+				size, lines = size+cost, lines+n
 			}
 			// A post that should wake the seat does so even when it lies beyond this batch.
 			if (!o.hold || e.Kind == "say" || e.Kind == "round" || e.Kind == "answer") && (!o.direct || named(&e.Event, m.Name)) {
 				wake = true
 			}
-		} else if e.From == m.Name && e.Kind == "answer" && !full {
+		} else if e.From == m.Name && e.Kind == "answer" {
 			// A seat is not sent its own answer, but its publication is news: the round
 			// is over, even when no other answer came with it.
-			revealed = true
+			wake = true
+			revealed = revealed || !full
 		}
 		if !full {
 			through = e.end
 		}
 	}
+	status, err := about()
+	if err != nil {
+		return Batch{}, nil, err
+	}
 	switch {
 	case status != "open":
 		b.Status = status
 	case len(b.Events) == 0 && !revealed:
-	case wake || final || revealed:
+	case wake || final:
 		b.Status = "messages"
 	default:
 		// Peers' conclusions, or posts for other seats: leave them unread until something wakes this seat.
@@ -448,7 +487,7 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 	moved := through != cur.Seen
 	cur.Seen = through
 	if len(b.Events) > 0 || o.mark || revealed {
-		cur.remember(mark{Nonce: o.nonce, From: start, To: through})
+		cur.remember(mark{Nonce: o.nonce, From: start, To: through, Revealed: revealed})
 		moved = true
 	}
 	if moved {
@@ -631,9 +670,12 @@ func (h *Hub) view(r *room, hd head, actor string) (*View, error) {
 	}
 	v := &View{Room: r.ID, Board: r.Board, Goal: r.Goal, Status: r.status(time.Now()), Phase: r.phase(),
 		Posts: hd.Posts, Limit: r.Limit, LastSeq: hd.Seq, Expires: r.Expires, Members: make([]Member, 0, len(r.Members))}
-	if rd := r.Round; rd != nil && rd.Open {
-		v.OpenSeats = max(0, rd.Need-len(rd.Of))
-		v.Pending = r.pending()
+	if rd := r.Round; rd != nil {
+		v.Round = rd.Seq
+		if rd.Open {
+			v.OpenSeats = max(0, rd.Need-len(rd.Of))
+			v.Pending = r.pending()
+		}
 	}
 	for _, m := range r.Members {
 		cur := h.loadCursor(r.ID, m.Name)
