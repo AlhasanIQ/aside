@@ -436,11 +436,11 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 	}
 	// The answer is for the round that is open now. If the request is delayed past the end
 	// of that round, it must not become an answer to the next one.
-	round, err := a.round(ctx, ref.room, actor)
+	round, born, err := a.round(ctx, ref.room, actor)
 	if err != nil {
 		return err
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "submit", Room: ref.room, Actor: actor, Text: text, Round: round})
+	res, err := a.c.do(ctx, &hub.Request{Op: "submit", Room: ref.room, Actor: actor, Text: text, Round: round, Born: born})
 	if err != nil {
 		return err
 	}
@@ -455,13 +455,18 @@ func runSubmit(ctx context.Context, a *app, args []string) error {
 	return nil
 }
 
-// round finds the question of the room's latest sealed round, by its post number.
-func (a *app) round(ctx context.Context, room, actor string) (int, error) {
+// round finds the question of the room's latest sealed round, by its post number, and the
+// room's own creation time. A request that carries both cannot act on any other round.
+func (a *app) round(ctx context.Context, room, actor string) (seq int, born int64, err error) {
 	res, err := a.c.do(ctx, &hub.Request{Op: "status", Room: room, Actor: actor})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return res.Room.Round, nil
+	if res.Room.Round == 0 {
+		// Sent without a question to name, the request could act on a round that begins later.
+		return 0, 0, &hub.Error{Code: hub.Invalid, Msg: fmt.Sprintf("%s has had no sealed round; post with aside say", room)}
+	}
+	return res.Room.Round, res.Room.Born, nil
 }
 
 func runReveal(ctx context.Context, a *app, args []string) error {
@@ -472,11 +477,11 @@ func runReveal(ctx context.Context, a *app, args []string) error {
 	if err != nil {
 		return err
 	}
-	round, err := a.round(ctx, ref.room, actor)
+	round, born, err := a.round(ctx, ref.room, actor)
 	if err != nil {
 		return err
 	}
-	res, err := a.c.do(ctx, &hub.Request{Op: "reveal", Room: ref.room, Actor: actor, Round: round})
+	res, err := a.c.do(ctx, &hub.Request{Op: "reveal", Room: ref.room, Actor: actor, Round: round, Born: born})
 	if err != nil {
 		return err
 	}

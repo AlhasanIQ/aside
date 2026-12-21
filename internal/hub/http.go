@@ -31,15 +31,14 @@ type Server struct {
 	Token      string        // shared hub token; empty admits every caller
 	Slice      time.Duration // longest single long-poll; default 50s
 	MaxWaiters int64         // blocked requests and the participants they follow; default 4096
-	Log        *slog.Logger
+	// WriteWindow is how long a client may take to accept one write before its request is dropped; default 30s.
+	WriteWindow time.Duration
+	Log         *slog.Logger
 
 	held atomic.Int64 // waiting slots in use
 }
 
 const maxBody = 64 << 10
-
-// writeWindow is how long a client may take to accept one write before its request is dropped.
-var writeWindow = 30 * time.Second
 
 // admit reserves n waiting slots, or reports that the hub is full. Each blocked
 // request holds a connection, a goroutine and a file watch, and each participant
@@ -59,6 +58,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.MaxWaiters <= 0 {
 		s.MaxWaiters = 4096
+	}
+	if s.WriteWindow <= 0 {
+		s.WriteWindow = 30 * time.Second
 	}
 	if s.Log == nil {
 		s.Log = slog.New(slog.DiscardHandler)
@@ -152,7 +154,7 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Hub.Do(r.Context(), q)
 	// A long-poll may have outlived any earlier deadline; give the answer its own.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeWindow))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.WriteWindow))
 	if err != nil {
 		status := statusOf(err)
 		if status >= 500 && status != http.StatusServiceUnavailable {
@@ -191,7 +193,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			started = true
 		}
 		// A client that stops reading must not hold the stream, and its slot, for ever.
-		_ = rc.SetWriteDeadline(time.Now().Add(writeWindow))
+		_ = rc.SetWriteDeadline(time.Now().Add(s.WriteWindow))
 		var err error
 		if v == nil {
 			_, err = w.Write([]byte("\n"))
@@ -227,7 +229,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
 	finished = true
-	_ = rc.SetWriteDeadline(time.Now().Add(writeWindow))
+	_ = rc.SetWriteDeadline(time.Now().Add(s.WriteWindow))
 	var e *Error
 	switch {
 	case err == nil:

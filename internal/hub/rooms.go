@@ -668,7 +668,7 @@ func (h *Hub) view(r *room, hd head, actor string) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Room: r.ID, Board: r.Board, Goal: r.Goal, Status: r.status(time.Now()), Phase: r.phase(),
+	v := &View{Room: r.ID, Board: r.Board, Goal: r.Goal, Status: r.status(time.Now()), Phase: r.phase(), Born: r.Created.UnixMilli(),
 		Posts: hd.Posts, Limit: r.Limit, LastSeq: hd.Seq, Expires: r.Expires, Members: make([]Member, 0, len(r.Members))}
 	if rd := r.Round; rd != nil {
 		v.Round = rd.Seq

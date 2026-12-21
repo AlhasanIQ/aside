@@ -659,12 +659,10 @@ func TestANewBoardSeatStartsWithPostsNotJoins(t *testing.T) {
 
 // An idle stream outlives the time allowed for one write.
 func TestAnIdleStreamIsNotCutByItsWriteDeadline(t *testing.T) {
-	window := writeWindow
-	writeWindow = 80 * time.Millisecond
-	defer func() { writeWindow = window }()
+	const window = 80 * time.Millisecond
 	h := newHub(t)
 	do(t, h, Request{Op: "open", Actor: who("p"), Board: "live", Text: "a stream"})
-	srv := httptest.NewUnstartedServer((&Server{Hub: h, Slice: 10 * time.Second}).Handler())
+	srv := httptest.NewUnstartedServer((&Server{Hub: h, Slice: 10 * time.Second, WriteWindow: window}).Handler())
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	defer srv.Close()
@@ -681,7 +679,7 @@ func TestAnIdleStreamIsNotCutByItsWriteDeadline(t *testing.T) {
 	if _, err = lines.ReadString('\n'); err != nil { // the open event
 		t.Fatal(err)
 	}
-	time.Sleep(4 * writeWindow)
+	time.Sleep(4 * window)
 	say(t, h, "live", "p", "after a quiet spell")
 	line, err := lines.ReadString('\n')
 	if err != nil || !strings.Contains(line, "after a quiet spell") {
@@ -721,5 +719,36 @@ func TestAPinnedBoardDoesNotRotateOnEveryPost(t *testing.T) {
 	say(t, h, "busy", "p", "after the round")
 	if got := kinds(t, h, "busy", "say"); len(got) > 20 {
 		t.Fatalf("the board kept %d posts after its round ended", len(got))
+	}
+}
+
+// A request names the room it was made for, so it cannot act on a board that was
+// removed and created again under the same name.
+func TestARequestForARemovedBoardDoesNotReachItsSuccessor(t *testing.T) {
+	h := newHub(t)
+	start := func() *View {
+		do(t, h, Request{Op: "open", Actor: who("p"), Board: "votes", Text: "decisions"})
+		do(t, h, Request{Op: "join", Actor: who("a"), Room: "votes", Name: "a"})
+		do(t, h, Request{Op: "join", Actor: who("b"), Room: "votes", Name: "b"})
+		return do(t, h, Request{Op: "round", Actor: who("p"), Room: "votes", Text: "the question", To: []string{"a", "b"}}).Room
+	}
+	first := start()
+	late := Request{Op: "reveal", Actor: who("p"), Room: "votes", Round: first.Round, Born: first.Born}
+	do(t, h, Request{Op: "close", Actor: who("p"), Room: "votes"})
+	if n, _, err := h.Prune(0); err != nil || n != 1 {
+		t.Fatalf("prune: %d %v", n, err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	second := start()
+	if second.Round != first.Round || second.Born == first.Born {
+		t.Fatalf("the test needs the same question number in a different room: %+v then %+v", first, second)
+	}
+	answer(t, h, "votes", "a", "A")
+	refuse(t, h, Gone, late)
+	lateAnswer := Request{Op: "submit", Actor: who("b"), Room: "votes", Text: "for the old board", Round: first.Round, Born: first.Born}
+	read(t, h, "votes", "b")
+	refuse(t, h, Gone, lateAnswer)
+	if v := do(t, h, Request{Op: "status", Room: "votes"}).Room; v.Phase != "blind" || len(v.Pending) != 1 {
+		t.Fatalf("a request for the removed board acted on the new one: %+v", v)
 	}
 }

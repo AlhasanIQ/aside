@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -681,4 +683,63 @@ func TestAnUnreachableHubIsNotAnEmptySession(t *testing.T) {
 	}
 	must(t, "version")
 	must(t, "guide")
+}
+
+// With no sealed round to name, a reveal or an answer is refused here and never sent.
+func TestRoundCommandsNeedARound(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_SESSION", "s")
+	must(t, "open", "no round here")
+	fails(t, "has had no sealed round", "reveal")
+	fails(t, "has had no sealed round", "submit", "an answer to nothing")
+}
+
+// An answer and a reveal name the round and the room they are for, as status reported them.
+func TestRoundCommandsNameTheirRoundAndRoom(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_KEY", strings.Repeat("k", 40))
+	h, err := hub.Open(filepath.Join(t.TempDir(), "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	var mu sync.Mutex
+	sent := map[string]hub.Request{}
+	inner := (&hub.Server{Hub: h}).Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var q hub.Request
+		if json.Unmarshal(body, &q) == nil && !q.Show {
+			mu.Lock()
+			sent[q.Op] = q
+			mu.Unlock()
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("ASIDE_URL", srv.URL)
+	t.Setenv("ASIDE_SESSION", "host")
+	var v struct {
+		Room  string
+		Round int
+		Born  int64
+	}
+	json.Unmarshal([]byte(must(t, "--json", "debate", "what is the root cause?")), &v)
+	t.Setenv("ASIDE_SESSION", "peer-a")
+	must(t, "join", v.Room, "a") // joining delivers the question
+	must(t, "submit", "A: the cursor")
+	t.Setenv("ASIDE_SESSION", "host")
+	must(t, "reveal")
+	json.Unmarshal([]byte(must(t, "--json", "status")), &v)
+	if v.Round == 0 || v.Born == 0 {
+		t.Fatalf("status names no round or no room: %+v", v)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, op := range []string{"submit", "reveal"} {
+		if q := sent[op]; q.Round != v.Round || q.Born != v.Born || q.Key == "" {
+			t.Fatalf("%s was sent as round %d of room %d with key %q, want round %d of room %d", op, q.Round, q.Born, q.Key, v.Round, v.Born)
+		}
+	}
 }
