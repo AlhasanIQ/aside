@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -449,8 +450,8 @@ func TestPruneKeepsARoomThatLostItsMetadata(t *testing.T) {
 	os.Remove(h.file("notes", "room.json"))
 	strange := "r-00000000000a"
 	os.MkdirAll(h.dir(strange), 0o700)
-	// Not what 0.2 wrote: it names another room and has no transcript.
-	os.WriteFile(h.file(strange, "room.json"), []byte(`{"room":"another","expires":"2000-01-01T00:00:00Z"}`), 0o600)
+	// Not what 0.2 wrote for this room: it has that layout, but it names another room.
+	os.WriteFile(h.file(strange, "room.json"), []byte(`{"room":"r-00000000000c","owner":"x","expires":"2000-01-01T00:00:00Z","members":[],"events":[]}`), 0o600)
 	empty := "r-00000000000b"
 	os.MkdirAll(h.dir(empty), 0o700)
 	long := time.Now().Add(-time.Hour)
@@ -685,5 +686,40 @@ func TestAnIdleStreamIsNotCutByItsWriteDeadline(t *testing.T) {
 	line, err := lines.ReadString('\n')
 	if err != nil || !strings.Contains(line, "after a quiet spell") {
 		t.Fatalf("the stream did not survive being idle (%s): %q %v", res.Proto, line, err)
+	}
+}
+
+// A long round on a small board must not make every post rewrite the journal.
+func TestAPinnedBoardDoesNotRotateOnEveryPost(t *testing.T) {
+	h := newHub(t)
+	do(t, h, Request{Op: "open", Actor: who("p"), Board: "busy", Text: "notes", Limit: 10})
+	do(t, h, Request{Op: "join", Actor: who("a"), Room: "busy", Name: "a"})
+	do(t, h, Request{Op: "join", Actor: who("b"), Room: "busy", Name: "b"})
+	do(t, h, Request{Op: "round", Actor: who("p"), Room: "busy", Text: "the question", To: []string{"a", "b"}})
+	inode := func() uint64 {
+		st, err := os.Stat(h.file("busy", "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Sys().(*syscall.Stat_t).Ino
+	}
+	rotations, last := 0, inode()
+	for i := 1; i <= 100; i++ {
+		say(t, h, "busy", "p", fmt.Sprintf("update %d", i))
+		if now := inode(); now != last {
+			rotations, last = rotations+1, now
+		}
+	}
+	if rotations > 4 {
+		t.Fatalf("100 posts during an open round rewrote the journal %d times", rotations)
+	}
+	if got := kinds(t, h, "busy", "round"); len(got) != 1 {
+		t.Fatalf("the question was lost: %q", got)
+	}
+	// When the round ends the board goes back to its bound.
+	do(t, h, Request{Op: "reveal", Actor: who("p"), Room: "busy"})
+	say(t, h, "busy", "p", "after the round")
+	if got := kinds(t, h, "busy", "say"); len(got) > 20 {
+		t.Fatalf("the board kept %d posts after its round ended", len(got))
 	}
 }

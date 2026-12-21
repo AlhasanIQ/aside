@@ -23,8 +23,8 @@ import (
 // A seat is a room and a name, written ROOM/NAME. Its credential is an HMAC of
 // that text under this installation's key, so the same seat works from any
 // shell on this machine with no state to carry, and a caller on another
-// machine cannot produce it. On a remote hub the hub's identity is part of the
-// text, so the credentials one hub sees are of no use on another.
+// machine cannot produce it. The hub's identity is part of the text, so the
+// credentials one hub sees are of no use on another.
 //
 // Some harnesses give every shell call a session id. Aside uses one only to
 // remember which seat the session took, so --seat can be left out. Nothing
@@ -57,7 +57,7 @@ type ident struct {
 	via         string // harness label shown to other seats
 	key         []byte
 
-	// scope names the hub in use: empty for the local one. It is asked for at most once.
+	// scope names the hub in use. It is asked for at most once.
 	scope  func() (string, error)
 	scoped *string
 }

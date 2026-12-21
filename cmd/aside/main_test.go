@@ -548,6 +548,31 @@ func TestCredentialsAndSeatsBelongToOneHub(t *testing.T) {
 	}
 }
 
+// A participant whose key is on two machines is one identity on a hub, whether a
+// process runs on the hub's own machine or reaches it over the network.
+func TestOneKeyIsOneIdentityOnAHubFromAnyMachine(t *testing.T) {
+	shell(t)
+	t.Setenv("ASIDE_KEY", strings.Repeat("k", 40))
+	t.Setenv("ASIDE_PARTICIPANT", "app")
+	hubHome := filepath.Join(t.TempDir(), "hub")
+	h, err := hub.Open(hubHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	srv := httptest.NewServer((&hub.Server{Hub: h}).Handler())
+	defer srv.Close()
+	t.Setenv("ASIDE_URL", srv.URL)
+	must(t, "open", "--board", "shared", "one identity", "--as", "app")
+	must(t, "say", "--room", "shared", "from a client machine")
+	// The same key in a shell on the hub machine, using the state directory directly.
+	t.Setenv("ASIDE_URL", "")
+	t.Setenv("ASIDE_HOME", hubHome)
+	if out := must(t, "say", "--room", "shared", "from the hub machine"); !strings.Contains(out, "to shared as app") {
+		t.Fatalf("the participant is someone else on the hub machine:\n%s", out)
+	}
+}
+
 func TestAHubThatSaysNothingDoesNotHoldACommand(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

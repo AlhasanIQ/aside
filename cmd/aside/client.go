@@ -28,7 +28,7 @@ type client interface {
 	do(ctx context.Context, q *hub.Request) (*hub.Response, error)
 	stream(ctx context.Context, q *hub.Request, emit func(any) error) error
 	where() string
-	// scope names the hub for credentials and remembered seats: empty for the local hub.
+	// scope names the hub, for credentials and remembered seats.
 	scope(ctx context.Context) (string, error)
 	close()
 }
@@ -93,8 +93,22 @@ func (l *local) open() (*hub.Hub, error) {
 	return l.hub, nil
 }
 
-func (l *local) where() string                         { return l.home }
-func (l *local) scope(context.Context) (string, error) { return "", nil }
+func (l *local) where() string { return l.home }
+
+// scope is the identity of the hub in this state directory. A process on the hub's own
+// machine and a client that reaches the same hub over the network derive the same
+// credentials from the same key.
+func (l *local) scope(context.Context) (string, error) {
+	h, err := l.open()
+	if err != nil {
+		return "", err
+	}
+	id, err := h.ID()
+	if err != nil {
+		return "", fmt.Errorf("cannot create the hub identity in %s: %w\n%s", l.home, err, sandboxHint)
+	}
+	return "hub:" + id, nil
+}
 
 func (l *local) close() {
 	if l.hub != nil {

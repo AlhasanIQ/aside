@@ -157,8 +157,9 @@ type head struct {
 	V       int   `json:"v"`
 	Seq     int   `json:"seq"`
 	First   int   `json:"first"`
-	Posts   int   `json:"posts"`   // events in the log that spend a room's budget
-	Content int   `json:"content"` // events in the log that reach inboxes; a board's retention counts these
+	Posts   int   `json:"posts"`           // events in the log that spend a room's budget
+	Content int   `json:"content"`         // events in the log that reach inboxes; a board's retention counts these
+	Floor   int   `json:"floor,omitempty"` // content left by the last rotation that an open round kept from dropping more
 	Size    int64 `json:"size"`
 }
 
@@ -547,14 +548,19 @@ func (h *Hub) append(r *room, hd *head, events []*Event) error {
 		return err
 	}
 	next.Size += int64(buf.Len())
-	if keep > 0 && next.Content > 2*keep {
-		// The question of an open sealed round stays until the round ends: its seats may not have read it.
-		pin := 0
-		if r.Round != nil && r.Round.Open {
-			pin = r.Round.Seq
-		}
+	// The question of an open sealed round stays until the round ends: its seats may not
+	// have read it. A rotation that the round kept from dropping enough is not tried again
+	// until the journal has doubled, so a long round does not rewrite it on every post.
+	pin := 0
+	if r.Round != nil && r.Round.Open {
+		pin = r.Round.Seq
+	}
+	if keep > 0 && next.Content > 2*keep && (pin == 0 || next.Content > 2*next.Floor) {
 		if next, err = h.rotate(id, keep, pin); err != nil {
 			return err
+		}
+		if next.Content > keep {
+			next.Floor = next.Content
 		}
 	}
 	*hd = next
