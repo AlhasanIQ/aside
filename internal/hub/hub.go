@@ -39,7 +39,7 @@ const (
 	roomSeats    = 32
 	boardSeats   = 256
 	boardCatchUp = 20       // posts a new board seat starts with
-	batchBytes   = 16 << 10 // text returned by one read
+	batchBytes   = 16 << 10 // printed size of the posts one read returns; a single post is never split
 	batchEvents  = 64
 	historyMax   = 1000      // events returned by one history request
 	retryWindow  = 512 << 10 // bytes of journal tail searched for a retry key

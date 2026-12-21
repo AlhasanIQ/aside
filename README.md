@@ -127,7 +127,7 @@ aside connect http://hub.internal:7433 --token-file ./token
 
 After `aside connect`, every `aside` command on that machine uses the hub, and agents need no extra flags or environment. `aside disconnect` goes back to the local hub.
 
-The token admits a machine to the hub. Each machine also has its own key, created on first use, from which its seat credentials are derived. A machine cannot read or post as a seat taken on another machine, so on a hub the seal of a blind round is enforced, not just respected.
+The token admits a machine to the hub. Each machine also has its own key, created on first use, from which its seat credentials are derived. A machine cannot read or post as a seat taken on another machine, so on a hub the seal of a blind round is enforced, not just respected. The credentials are also bound to the hub they were made for: what a machine presents to one hub is of no use on another, and each hub has its own remembered seats.
 
 `aside serve` speaks plain HTTP unless you give it `--tls-cert` and `--tls-key`. Keep a plain hub on a private network such as a VPN or tailnet, or put it behind a TLS proxy. [docs/hub.md](docs/hub.md) covers deployment, the systemd unit, the container image, metrics, retention, backup and the HTTP protocol.
 
@@ -141,14 +141,15 @@ Its host does not poll. It runs one `aside listen --json --participant ID …` a
 
 - A post gets its number under a file lock, is appended to the room's journal and is synced before `Sent #N` is printed. The transcript is never rewritten, so the cost of a post does not grow with the room.
 - A waiting seat is woken by a file notification and reads the journal again. A seat that is busy sees the post at its next command.
-- A read moves the seat's cursor. If the output was lost, `aside next --again` returns the same batch. A read returns at most 16 KiB of text or 64 posts and says how many more are waiting.
+- A read moves the seat's cursor. If the output was lost, `aside next --again` returns the same batch, without the posts that arrived since. A read prints at most 64 posts and about 16 KiB, and says how many more are waiting. One post is never split, so a single post of thousands of short lines can print up to 25 KiB.
 - A retry of `aside say` with the same `--key` and text posts once, even after the room has ended. The key is looked for in the newest 512 KiB of the journal, so retry soon. Over a hub, the client adds a key and retries on its own.
 - A seat shown as `waiting` holds a file lock for as long as it is blocked. A waiter that is killed stops showing at once.
 - A post holds 8 KiB of UTF-8. A room holds up to 1000 posts and 32 seats, and lives at most 168 hours. A board holds up to 10000 posts and 256 seats.
 - Posts cannot be edited or deleted. The transcript is evidence. Correct a post with a reply.
 - Ended rooms stay on disk until `aside prune` or the daemon's `--retain` removes them (seven days by default).
-- `status`, `join` and `history` read a room's whole journal. That is at most 8 MB for a room. A board holding thousands of large posts makes those three commands slower; posting and reading new posts are not affected.
-- Rooms written by release 0.2 are not readable. They are left alone and removed a week after their last change.
+- A change that also publishes posts, such as the reveal of a sealed round, is saved before the posts are written. If a crash comes between the two, the next command on the room finishes the job, so a room and its transcript do not disagree.
+- `status`, `join` and `history` read a room's whole journal. A room of 1000 full posts is 8 MB of text and at most about twice that on disk. A board holding thousands of large posts makes those three commands slower; posting and reading new posts are not affected.
+- Rooms written by release 0.2 are not readable. They are never changed, and `aside prune` removes one only after the lifetime it recorded and the retention period have both passed.
 
 On one machine, everything belongs to one OS account, and that account is the trust boundary: any process of that user can read the state directory and act as any seat. Blind rounds are sealed against the `aside` command, not against the file system. Use a hub when that is not enough.
 

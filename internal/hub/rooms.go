@@ -409,14 +409,16 @@ func (h *Hub) read(actor, id string, o readOpts, final bool) (Batch, *room, erro
 	for i := range entries {
 		e := &entries[i]
 		if e.From != m.Name && delivered(e.Kind) && visible(&e.Event, m.Name) {
-			if len(b.Events) > 0 && (size+len(e.Text) > batchBytes || len(b.Events) == batchEvents) {
+			// A batch is bounded as it is printed, where each continuation line is indented by four bytes.
+			cost := len(e.Text) + 4*strings.Count(e.Text, "\n")
+			if len(b.Events) > 0 && (size+cost > batchBytes || len(b.Events) == batchEvents) {
 				full = true
 			}
 			if full {
 				b.More++
 			} else {
 				b.Events = append(b.Events, e.Event)
-				size += len(e.Text)
+				size += cost
 			}
 			// A post that should wake the seat does so even when it lies beyond this batch.
 			if (!o.hold || e.Kind == "say" || e.Kind == "round" || e.Kind == "answer") && (!o.direct || named(&e.Event, m.Name)) {
